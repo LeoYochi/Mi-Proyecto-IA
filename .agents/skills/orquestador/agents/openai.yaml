@@ -1,0 +1,4 @@
+interface:
+  display_name: "Orquestador"
+  short_description: "Orquesta cambios en el sistema de talleres"
+  default_prompt: "Usa $orquestador para analizar y completar esta tarea del sistema de talleres."

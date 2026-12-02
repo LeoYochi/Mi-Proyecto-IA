@@ -1,0 +1,12 @@
+**
+!backend/
+!backend/Dockerfile
+!backend/requirements.txt
+!backend/alembic.ini
+!backend/alembic/
+!backend/alembic/**
+!backend/app/
+!backend/app/**
+!config/
+!config/password-policy.json
+**/__pycache__/
