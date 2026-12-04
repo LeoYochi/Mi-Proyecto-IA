@@ -70,11 +70,11 @@ def test_body_limit_stops_request_before_multipart_parser(monkeypatch, declared,
 
 def test_validation_response_omits_sensitive_input(client):
     invalid = 'sintetico-valor-invalido'
-    response = client.post('/api/auth/reset-password', json={'token': 'corto', 'password': invalid})
+    response = client.post('/api/auth/totp/confirm', json={'token': 'corto', 'code': invalid})
     assert response.status_code == 422
     assert invalid not in response.text and 'corto' not in response.text
     errors = response.json()['detail']
-    assert {error['loc'][-1] for error in errors} == {'token', 'password'}
+    assert {error['loc'][-1] for error in errors} == {'token', 'code'}
     assert all(set(error) == {'loc', 'type', 'msg'} for error in errors)
 
 

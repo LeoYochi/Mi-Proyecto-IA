@@ -1,3 +1,4 @@
+from conftest import authenticate, provision_code
 import os
 import pytest
 from sqlalchemy import text, select, func, inspect
@@ -26,14 +27,14 @@ def test_isolated_connection(client):
     generator.close()
 
 def test_reads_and_rejected_actions_are_audited(client):
-    response = client.post('/api/auth/login', json={'workshop': 'uno', 'email': 'u2@example.com', 'password': 'Clave123'})
+    response = authenticate(client, 'u2@example.com', provision_code(2))
     headers = {'Authorization': 'Bearer '+response.json()['access_token']}
     assert client.get('/api/users', headers=headers).status_code == 403
     generator = app.dependency_overrides[db_session]()
     db = next(generator)
     assert db.scalar(select(Audit).where(Audit.action == 'http.rejected.403', Audit.actor_id == 2, Audit.workshop_id == 1)) is not None
     generator.close()
-    response = client.post('/api/auth/login', json={'workshop': 'uno', 'email': 'u1@example.com', 'password': 'Clave123'})
+    response = authenticate(client, 'u1@example.com', provision_code(1))
     assert response.status_code == 200
     headers = {'Authorization': 'Bearer '+response.json()['access_token']}
     assert client.get('/api/me', headers=headers).status_code == 200
@@ -78,13 +79,11 @@ def test_real_mysql_connection_and_seed_login():
         head = ScriptDirectory.from_config(Config('alembic.ini')).get_current_head()
         assert connection.scalar(text('SELECT version_num FROM alembic_version')) == head
         assert connection.scalar(select(func.count()).select_from(Role)) == 6
-    assert settings.seed_admin_password is not None
+    code = os.environ.get('MYSQL_TEST_TOTP_CODE')
+    assert code, 'Configura MYSQL_TEST_TOTP_CODE con un código vigente del administrador de prueba'
     # No override: atraviesa PyMySQL y MySQL real; no crea ni elimina tablas.
     with TestClient(app) as client:
-        response = client.post('/api/auth/login', json={
-            'workshop': settings.seed_workshop_slug,
-            'email': str(settings.seed_admin_email),
-            'password': settings.seed_admin_password.get_secret_value()})
+        response = authenticate(client, str(settings.seed_admin_email), code, os.environ['MYSQL_TEST_PASSWORD'])
         assert response.status_code == 200
         data = response.json()
         assert data['user']['role'] == 'admin'

@@ -26,7 +26,7 @@ From `frontend/`, run `npm install`, `npm run dev`, `npm run build`, or `npm run
 Use four-space Python indentation and snake_case functions/modules. Follow existing two-space JavaScript/Vue indentation, single quotes, and `<script setup>` composition. Name Vue components in PascalCase. Keep interface text in Spanish. Use Vuetify components and the shared Fetch client. No formatter or linter is currently configured.
 
 ## Testing Guidelines
-Name backend tests `test_*.py` and browser tests `*.spec.js`. Cover authorization, workshop isolation, validation, duplicate handling, soft deletion, and migration compatibility. No numeric coverage threshold is configured. Set `$env:RUN_MYSQL_TESTS='1'` for live MySQL checks against a migrated, seeded database. Playwright starts/reuses Vite; install its browser or set `$env:PLAYWRIGHT_CHROME='1'` for installed Chrome. API-backed identity tests additionally require `E2E_EMAIL` and `E2E_PASSWORD`.
+Name backend tests `test_*.py` and browser tests `*.spec.js`. Cover authorization, workshop isolation, validation, duplicate handling, soft deletion, and migration compatibility. No numeric coverage threshold is configured. Set `$env:RUN_MYSQL_TESTS='1'` for live MySQL checks against a migrated, seeded database. Playwright starts/reuses Vite; install its browser or set `$env:PLAYWRIGHT_CHROME='1'` for installed Chrome. API-backed identity tests additionally require `E2E_EMAIL` and `E2E_TOTP_CODE`.
 
 ## Commit & Pull Request Guidelines
 This checkout has no Git history available to establish conventions. Use concise imperative messages, such as `Add M02 vehicle validation`. PRs should explain behavior, reference relevant issues, list verification results, describe migrations, and include screenshots for UI changes.

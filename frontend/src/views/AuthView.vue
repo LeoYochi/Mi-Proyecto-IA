@@ -3,14 +3,14 @@ import {passwordPolicy,passwordMessage,passwordRule,passwordCounter} from '../pa
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { VRadio, VRadioGroup } from 'vuetify/components'
-import { api, login, auth, registerAccount } from '../api'
+import { api, authErrorMessage, startLogin, registerAccount } from '../api'
 import WorkshopFields from './WorkshopFields.vue'
 const route = useRoute(), router = useRouter()
-const mode = computed(() => route.path), form = ref(), busy = ref(false), error = ref(''), message = ref(''), show = ref(false)
+const mode = computed(() => route.path), form = ref(), busy = ref(false), error = ref(''), show = ref(false)
 const registration = computed(() => mode.value === '/registro')
 const workshopVerification = computed(() => mode.value === '/confirmar-correo-taller')
 const verification = computed(() => mode.value === '/confirmar-correo' || workshopVerification.value)
-const linkMode = computed(() => verification.value || mode.value === '/restablecer')
+const linkMode = verification
 const registrationType = ref('client')
 const workshopRegistration = computed(() => registration.value && registrationType.value === 'workshop')
 const workshop = ref({ name: '', rfc: '', email: '', street_number: '', postal_code: '', state_id: '', municipality_id: null, colony_id: null })
@@ -22,7 +22,7 @@ if (signup) {
 }
 const snackbar = ref(!!signup)
 const fieldErrors = ref({})
-const data = ref({ name: '', workshop: '', workshopRfc: signup?.workshopRfc || '', email: signup?.email || '', password: '', confirm: '' })
+const data = ref({ name: '', workshopRfc: '', email: signup?.email || '', password: '', confirm: '' })
 const resetToken = new URLSearchParams(location.hash.slice(1)).get('token') || ''
 if (resetToken && linkMode.value) history.replaceState(history.state, '', location.pathname)
 const required = v => !!v || 'Campo obligatorio'
@@ -44,7 +44,7 @@ function changeRegistrationType() {
 async function submit() {
   if (busy.value || !(await form.value.validate()).valid || busy.value ||
       (workshopRegistration.value && (postalBusy.value || !workshop.value.colony_id))) return
-  busy.value = true; error.value = ''; message.value = ''
+  busy.value = true; error.value = ''
   try {
     if (registration.value) {
       const { name, email, password, confirm, workshopRfc } = data.value
@@ -65,14 +65,15 @@ async function submit() {
       } })
     }
     else if (mode.value === '/login') {
-      const { email, password, workshopRfc } = data.value
-      await login({ email, password, ...(workshopRfc.trim() ? { workshop_rfc: workshopRfc.trim() } : {}) })
-      await router.push(auth.user.role === 'admin' && auth.user.workshop_status !== 'inactivo' ? '/usuarios' : '/perfil')
+      const { email, password } = data.value
+      await startLogin({ email: email.trim(), password })
+      data.value.password = ''
+      await router.push('/login/verificacion')
     }
-    else if (mode.value === '/recuperar') message.value = (await api('/auth/forgot-password', 'POST', { workshop: data.value.workshop, email: data.value.email })).message
-    else { await api('/auth/reset-password', 'POST', { token: resetToken, password: data.value.password }); message.value = 'Contraseña restablecida. Ya puedes iniciar sesión.'; data.value.password = ''; data.value.confirm = '' }
   } catch (e) {
-    error.value = e.message
+    error.value = mode.value === '/login' && e.status === 401
+      ? 'No pudimos iniciar sesión. Revisa los datos. Si hiciste varios intentos, espera antes de volver a intentar.'
+      : authErrorMessage(e)
     if (registration.value) fieldErrors.value = e.details?.fields || {}
   } finally { busy.value = false }
 }
@@ -96,7 +97,6 @@ function registerWorkshop(name, email, password, confirm, rfc) {
     </v-card></v-col>
     <v-col cols="12" md="6" order="1" order-md="2"><v-card class="pa-6 pa-md-8">
       <v-alert v-if="error" type="error" class="mb-4">{{ error }}</v-alert>
-      <v-alert v-if="message" type="success" class="mb-4" role="status">{{ message }}</v-alert>
       <v-alert v-if="linkMode && !resetToken" type="warning" class="mb-4">Abre el enlace que recibiste por correo.</v-alert>
       <v-snackbar v-model="snackbar" color="success" timeout="5000">{{ signup?.message }}</v-snackbar>
       <v-radio-group v-if="registration" v-model="registrationType" inline hide-details class="mb-4"
@@ -109,15 +109,19 @@ function registerWorkshop(name, email, password, confirm, rfc) {
           :rules="[nameRule]" :error-messages="workshopRegistration ? fieldErrors.account_name : fieldErrors.name"
           @update:model-value="clearField('name'); clearField('account_name')" />
         <template v-if="!linkMode">
-          <v-text-field v-if="mode === '/recuperar'" v-model="data.workshop" label="Clave del taller" :rules="[required]" autocomplete="organization" />
           <v-text-field v-model="data.email" label="Correo electrónico" type="email" :rules="registration ? [emailRule] : [required]" autocomplete="username"
             :error-messages="workshopRegistration ? fieldErrors.account_email : fieldErrors.email"
             @update:model-value="clearField('email'); clearField('account_email')" />
         </template>
-        <template v-if="mode !== '/recuperar'">
-          <v-text-field v-model="data.password" :label="linkMode ? 'Nueva contraseña' : 'Contraseña'" :type="show ? 'text' : 'password'" :rules="mode === '/login' ? [required] : [passwordRule]" :autocomplete="mode === '/login' ? 'current-password' : 'new-password'" :counter="mode === '/login' ? false : passwordPolicy.maxLength" :counter-value="passwordCounter" :persistent-counter="mode !== '/login'" :hint="mode === '/login' ? '' : passwordMessage" :persistent-hint="mode !== '/login'" :append-inner-icon="show ? 'mdi-eye-off' : 'mdi-eye'" @click:append-inner="show = !show"
+        <template v-if="mode === '/login'">
+          <v-text-field v-model="data.password" label="Contraseña" :type="show ? 'text' : 'password'"
+            :rules="[required]" maxlength="128" autocomplete="current-password"
+            :append-inner-icon="show ? 'mdi-eye-off' : 'mdi-eye'" @click:append-inner="show = !show" />
+        </template>
+        <template v-else>
+          <v-text-field v-model="data.password" :label="linkMode ? 'Nueva contraseña' : 'Contraseña'" :type="show ? 'text' : 'password'" :rules="[passwordRule]" autocomplete="new-password" :counter="passwordPolicy.maxLength" :counter-value="passwordCounter" persistent-counter :hint="passwordMessage" persistent-hint :append-inner-icon="show ? 'mdi-eye-off' : 'mdi-eye'" @click:append-inner="show = !show"
             :error-messages="fieldErrors.password" @update:model-value="clearField('password'); clearField('password_confirmation')" />
-          <v-text-field v-if="linkMode || registration" v-model="data.confirm" label="Confirmar contraseña" type="password" autocomplete="new-password" :counter="passwordPolicy.maxLength" persistent-counter :counter-value="passwordCounter" :hint="mode === '/restablecer' ? passwordMessage : ''" :persistent-hint="mode === '/restablecer'" :rules="[v => v === data.password || 'Las contraseñas no coinciden']"
+          <v-text-field v-model="data.confirm" label="Confirmar contraseña" type="password" autocomplete="new-password" :counter="passwordPolicy.maxLength" persistent-counter :counter-value="passwordCounter" :rules="[v => v === data.password || 'Las contraseñas no coinciden']"
             :error-messages="fieldErrors.password_confirmation" @update:model-value="clearField('password_confirmation')" />
         </template>
         <WorkshopFields v-if="workshopRegistration" v-model="workshop" v-model:photo="photo" v-model:postal-busy="postalBusy"
@@ -128,11 +132,11 @@ function registerWorkshop(name, email, password, confirm, rfc) {
           @update:model-value="clearField('workshop_rfc')" />
         <v-btn block color="primary" size="large" type="submit" :loading="busy"
           :disabled="(linkMode && !resetToken) || (workshopRegistration && (postalBusy || !workshop.colony_id))">
-          {{ registration ? 'Crear cuenta' : mode === '/login' ? 'Iniciar sesión' : mode === '/recuperar' ? 'Enviar enlace' : verification ? 'Confirmar correo' : 'Guardar contraseña' }}
+          {{ registration ? 'Crear cuenta' : mode === '/login' ? 'Iniciar sesión' : 'Confirmar correo' }}
         </v-btn>
       </v-form>
       <template v-if="mode === '/login'">
-        <v-btn to="/recuperar" variant="text" block class="mt-3">Olvidé mi contraseña</v-btn>
+        <v-btn to="/recuperar" variant="text" block class="mt-3">Vincular o recuperar autenticador</v-btn>
         <v-btn to="/registro" variant="text" color="blue-darken-3" block class="mt-4 font-weight-bold">
           ¿No tienes cuenta? Regístrate aquí
         </v-btn>

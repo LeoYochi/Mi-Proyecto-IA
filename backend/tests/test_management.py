@@ -3,7 +3,7 @@ from PIL import Image
 from sqlalchemy import select
 from app import database
 from app.models import State, Municipality, PostalCode, Colony, Role, Workshop, Audit
-from conftest import signin
+from conftest import authenticate, provision_code, signin
 
 
 def test_reactivate_workshop_enforces_scope_and_audits_transition(client):
@@ -97,5 +97,5 @@ def test_receptionist_can_register_and_cannot_manage_roles(client, monkeypatch, 
 def test_inactive_role_revokes_login(client):
     headers = signin(client)
     assert client.delete('/api/roles/client', headers=headers).status_code == 200
-    response = client.post('/api/auth/login', json={'workshop':'uno','email':'u2@example.com','password':'Clave123'})
+    response = authenticate(client, 'u2@example.com', provision_code(2))
     assert response.status_code == 401

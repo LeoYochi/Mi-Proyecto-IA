@@ -1,3 +1,4 @@
+from conftest import authenticate, provision_code
 import re
 import ssl
 from importlib.metadata import version
@@ -53,9 +54,7 @@ def test_openapi_is_available_only_in_development(monkeypatch):
 def test_production_headers_and_cookie_flags(client, monkeypatch):
     monkeypatch.setattr(settings, 'app_env', 'production')
     monkeypatch.setattr(settings, 'cookie_secure', True)
-    response = client.post('/api/auth/login', json={
-        'workshop': 'uno', 'email': 'u1@example.com', 'password': 'Clave123',
-    })
+    response = authenticate(client, 'u1@example.com', provision_code(1))
     assert response.status_code == 200
     assert "frame-ancestors 'none'" in response.headers['Content-Security-Policy']
     assert response.headers['X-Frame-Options'] == 'DENY'

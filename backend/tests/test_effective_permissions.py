@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, inspect, select, text
 from app import database
 from app.models import Grant, Role, User
 from app.security import ACCESS_ROLES, passwords
-from conftest import signin
+from conftest import authenticate, provision_code, signin
 
 
 STAFF = {'admin', 'receptionist'}
@@ -38,9 +38,7 @@ def role_session(client, code):
 @pytest.mark.parametrize('code', ['admin', 'receptionist', 'advisor', 'technician', 'client', 'custom', 'system'])
 def test_default_permissions_preserve_previous_endpoint_matrix(client, code):
     role_session(client, code)
-    login = client.post('/api/auth/login', json={
-        'workshop': 'uno', 'email': 'u100@example.com', 'password': 'Clave123',
-    })
+    login = authenticate(client, 'u100@example.com', provision_code(100))
     if code == 'system':
         assert login.status_code == 401
         return

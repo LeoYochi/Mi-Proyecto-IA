@@ -1,3 +1,4 @@
+from conftest import authenticate, provision_code
 from secrets import token_urlsafe
 
 import pytest
@@ -6,7 +7,7 @@ from pydantic import ValidationError
 
 from app import database, main
 from app.api_contract import TAGS
-from app.config import Settings
+from app.config import Settings, settings
 from app.models import User
 from app.role_service import role_for
 
@@ -73,16 +74,15 @@ def test_development_swagger_can_try_cookie_based_operations(client):
 
 
 def test_production_docs_require_live_admin_session(client, monkeypatch):
-    config = production(enable_docs=True)
+    config = production(enable_docs=True, totp_encryption_key=settings.totp_encryption_key)
     monkeypatch.setattr(main, 'settings', config)
     with TestClient(main.create_api(config), base_url=ORIGIN) as browser:
         paths = ('/docs', '/openapi.json')
         assert [browser.get(path).status_code for path in paths] == [401, 401]
-        credentials = {'workshop': 'uno', 'email': 'u2@example.com', 'password': 'Clave123'}
-        member = browser.post('/api/auth/login', json=credentials)
+        member = authenticate(browser, 'u2@example.com', provision_code(2))
         assert member.status_code == 200
         assert [browser.get(path).status_code for path in paths] == [401, 401]
-        admin = browser.post('/api/auth/login', json=credentials | {'email': 'u1@example.com'})
+        admin = authenticate(browser, 'u1@example.com', provision_code(1))
         assert admin.status_code == 200
         scoped_cookies = [item for item in admin.headers.get_list('set-cookie') if item.startswith(main.DOCS_COOKIE)]
         assert len(scoped_cookies) == 2
@@ -95,9 +95,9 @@ def test_production_docs_require_live_admin_session(client, monkeypatch):
         assert "'nonce-" in swagger.headers['content-security-policy']
         assert browser.get('/openapi.json').status_code == 200
         assert browser.get('/api/me').status_code == 401
-        assert browser.post('/api/auth/login', json=credentials).status_code == 200
+        assert authenticate(browser, 'u2@example.com', provision_code(2)).status_code == 200
         assert [browser.get(path).status_code for path in paths] == [401, 401]
-        assert browser.post('/api/auth/login', json=credentials | {'email': 'u1@example.com'}).status_code == 200
+        assert authenticate(browser, 'u1@example.com', provision_code(1)).status_code == 200
         with database.SessionLocal.begin() as db:
             admin_user = db.get(User, 1)
             admin_user.role = role_for(db, admin_user.workshop_id, 'receptionist').id

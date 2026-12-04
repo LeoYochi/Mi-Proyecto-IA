@@ -1,10 +1,64 @@
-# M01 · Backend FastAPI y MySQL
+# Taller Mecánico · M01, M02 y M03
 
-Vue 3/Vuetify 3 consume `/api` con Fetch. Backend: SQLAlchemy 2, PyMySQL, pydantic-settings, Alembic, Argon2id y JWT. Los contratos del frontend se conservan. Alcance: M01.
+Vue 3/Vuetify 3 consume `/api` con Fetch. El backend usa FastAPI, SQLAlchemy 2, PyMySQL, pydantic-settings, Alembic, Argon2id y JWT.
+
+## M03 · Órdenes de trabajo
+
+Aplica la migración `0015_work_orders` con `alembic upgrade head` antes de arrancar la versión actual. Recepción registra entradas en `/ordenes/nueva` para clientes y vehículos activos vinculados en su taller. El backend asigna el folio y el estado Activa. El contador del taller y la orden se guardan en la misma transacción.
+
+En `/ordenes`, Recepción y Administración consultan su propio taller. Técnico ve sus órdenes asignadas. El módulo aplica las concesiones existentes `orders.open` para Recepción y `orders.assigned` para Administración y Técnico. Recepción asigna al técnico desde el detalle de una orden activa.
+
+La API expone `POST /api/orders`, `GET /api/orders` y `GET /api/orders/{order_id}`. El listado admite `page`, `size` y `search` por folio, nombre del cliente o datos del vehículo.
+
+### Corrección, asignación y evidencias
+
+Aplica la migración `0016_work_order_evidence` para habilitar las evidencias. En una orden activa, Recepción puede corregir la fecha, el kilometraje, el motivo y las observaciones, asignar un técnico activo con permiso de consulta de órdenes y gestionar fotografías. Reasignar una orden cambia inmediatamente el alcance de consulta del técnico.
+
+Las imágenes se almacenan en `order-evidence` junto al directorio privado de fotos de talleres, dentro del mismo volumen de cargas de Compose. Cada consulta requiere una sesión autorizada. `PHOTO_MAX_BYTES` define el límite por JPEG o PNG (5 MiB por defecto) y `ORDER_EVIDENCE_REQUEST_MAX_BYTES` limita cada tanda (25 MiB por defecto). Se pueden enviar varias tandas a la misma orden.
+
+### Diagnóstico y cierre
+
+La migración `0017_work_order_resolutions` agrega el registro de cierre y conserva los datos existentes. El técnico asignado confirma el diagnóstico con `POST /api/orders/{order_id}/diagnosis` y la orden pasa a Completada. Administración puede cancelar una orden activa con `POST /api/orders/{order_id}/cancel` y un motivo opcional. Ambas acciones conservan el folio, los datos de recepción y las fotos. Completada y Cancelada son estados finales. El detalle devuelve los datos disponibles del cierre.
+
+### Costos e IVA
+
+La migración `0018_work_order_pricing` agrega el desglose en pesos mexicanos. El técnico asignado puede agregar, cambiar y quitar conceptos en el formulario antes de confirmar el diagnóstico. Envía `concepts` en la misma solicitud, con una descripción y un costo decimal por concepto. La API admite diagnósticos sin costo y limita el tamaño completo de la solicitud a 512 KiB.
+
+MySQL conserva los conceptos y los importes finales en columnas DECIMAL. FastAPI suma los costos, aplica el IVA del 16 % al subtotal, redondea el impuesto a centavos con redondeo al más cercano y empates hacia arriba, y suma el total. El detalle incluye los conceptos y los importes dentro de `pricing` en modo consulta. Las órdenes completadas antes de esta fase tienen `pricing: null`. Un diagnóstico nuevo sin costo registra explícitamente importes de `0.00`.
+
+### Orden definitiva en PDF
+
+Tras aplicar `0019_work_order_documents`, Administración puede emitir un original en carta desde una orden completada con costos definitivos. La emisión usa el nombre del administrador autenticado y el nombre vigente del cliente. Guarda ambos nombres, la fecha, la versión, la huella SHA-256 y los bytes del PDF de forma privada en MySQL. Volver a emitir la misma orden devuelve su original. Recepción puede consultar, descargar e imprimir el PDF ya emitido mediante el visor del navegador.
+
+`POST /api/orders/{order_id}/document` emite y devuelve los datos del original. `GET /api/orders/{order_id}/document` entrega el PDF al visor y admite `?download=true` para descargarlo. Las órdenes históricas sin costos quedan sin documento definitivo. Las órdenes nuevas sin cargo conservan sus importes de `0.00` en el PDF.
+
+### Archivo del PDF firmado
+
+Aplica `0020_signed_work_order_documents` para habilitar el archivo. Administración o Recepción pueden cargar un escaneo cuando la orden está completada y su PDF original ya fue emitido. El usuario comprueba visualmente la correspondencia y las dos firmas físicas antes de confirmar. El escaneo se conserva como un registro único, asociado a la versión original, con sus propios bytes en MySQL, fecha, usuario y SHA-256. El estado de la orden sigue siendo Completada.
+
+`POST /api/orders/{order_id}/document/signed` recibe los campos `file` y `confirmed` por multipart. El detalle de la orden devuelve los metadatos archivados. `GET /api/orders/{order_id}/document/signed` sirve el PDF autorizado y admite `?download=true`.
+
+`SIGNED_PDF_MAX_BYTES` admite hasta 30 MiB y tiene un valor predeterminado de 20 MiB. La API permite un margen adicional de 256 KiB para el multipart. En Compose, Caddy reenvía la solicitud sin un límite adicional configurado. Si se ajusta fuera de Compose, el proxy y `max_allowed_packet` de MySQL deben admitir el tamaño configurado, incluyendo el escape del binario. El validador aplica límites de páginas y objetos y rechaza cifrado y contenido activo detectable. La huella identifica los bytes almacenados. La revisión de las firmas físicas corresponde al usuario que archiva.
 
 ## Requisitos
 
 Python 3.11+, Docker con Compose y motor activo, y Node 20.19+ para la SPA.
+
+## Inicio de sesión con Google Authenticator
+
+Primero ingresa correo y contraseña. Después, en una pantalla independiente, ingresa el código de seis dígitos de Google Authenticator. Si el correo y la contraseña corresponden a más de un taller, elige uno en esa segunda pantalla. El desafío vence tras tres minutos y la sesión comienza al verificar el código.
+
+1. Instala las dependencias actualizadas y aplica `alembic upgrade head` en desarrollo. Configura `TOTP_ENCRYPTION_KEY` en el archivo privado del entorno. Genera la clave Fernet una vez con `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`, desde el entorno virtual y en una terminal privada. Usa la misma clave para la API y el operador. Respáldala de forma segura. Cambiarla sin un procedimiento de rotación requiere volver a vincular las cuentas.
+2. Una vez confirmada la cuenta, el operador verifica la identidad del titular por un canal independiente y ejecuta desde `backend/` con su entorno virtual:
+
+   ```powershell
+   python -m app.enroll_authenticator --workshop taller-ejemplo --email admin@example.com
+   ```
+
+3. El operador entrega la autorización de 15 minutos al titular por el canal verificado. El titular abre **Vincular o recuperar autenticador**, ingresa la autorización y añade la clave manualmente en Google Authenticator como cuenta basada en el tiempo.
+4. El titular confirma con un código vigente y espera el siguiente código para iniciar sesión. Para recuperar acceso se repite el mismo procedimiento. Al confirmar el reemplazo se invalidan el secreto anterior, la autorización y las sesiones de esa cuenta.
+
+El comando de operador requiere acceso a una terminal de confianza y a la configuración de la aplicación. Corre en el mismo entorno de datos que la API. El seed conserva su configuración de contraseña para la creación de cuentas. La cuenta creada por el seed utiliza esa contraseña hasta que se cambie.
 
 ## Desarrollo con PowerShell
 
@@ -30,7 +84,7 @@ Remove-Item Env:RUN_MYSQL_TESTS
 .\.venv\Scripts\python.exe -m app.serve
 ```
 
-API: `http://127.0.0.1:8000/docs`. Login: correo `admin@example.com` y contraseña `SEED_ADMIN_PASSWORD` del `.env` local. El formulario pide solo correo y contraseña; el backend toma el taller de `LOGIN_WORKSHOP_SLUG` o, si se omite, de `SEED_WORKSHOP_SLUG` (por defecto `taller-ejemplo`). Cambiar `SEED_*` antes del seed para personalizar la cuenta. El seed no sobrescribe usuarios ni contraseñas existentes ni restablece permisos editados.
+API en `http://127.0.0.1:8000/docs`. Vincula la cuenta `admin@example.com` antes del primer acceso. Cambia `SEED_*` antes del seed para personalizar la cuenta. El seed conserva usuarios, credenciales y permisos previos. Para la prueba de login con MySQL real, configura `MYSQL_TEST_PASSWORD` y `MYSQL_TEST_TOTP_CODE` en una terminal privada con la contraseña y un código vigente del administrador de prueba.
 
 Generar secretos manualmente:
 
@@ -47,6 +101,15 @@ npm.cmd run dev
 ```
 
 Abrir `http://localhost:5173`. Vite envía `/api` a FastAPI. Con `APP_ENV=development`, el servidor se recarga al cambiar archivos Python, registra en nivel DEBUG y usa cookies sin `Secure` para HTTP local. CORS permite los dos orígenes de Vite en el puerto 5173. Swagger puede ejecutar operaciones CSRF desde la propia API local, en el puerto 8000.
+
+### Demostración académica en el entorno preparado
+
+- **Comprobar servicios.** Desde la raíz, ejecuta `docker compose --env-file backend/.env --profile development ps`. Si el contenedor de desarrollo existente está detenido, inicia ese contenedor con `docker start taller-mecanico-mysql-1`. Si la instalación es nueva, usa el comando Compose de la sección anterior. Desde `backend/`, ejecuta `.\.venv\Scripts\python.exe -m alembic current` y verifica `0021_login_challenges`. Respalda la base objetivo antes de aplicar migraciones pendientes.
+- **Abrir la aplicación.** Usa `http://localhost:5173`, `http://127.0.0.1:8000/api/health` y `http://127.0.0.1:8000/docs`. Si los servidores están detenidos, inicia FastAPI desde `backend/` con `.\.venv\Scripts\python.exe -m app.serve` y Vite desde `frontend/` con `npm.cmd run dev`.
+- **Vincular las cuentas.** El taller local `demo-entrega` tiene RFC `DME261203F09` y las cuentas sintéticas `admin.entrega@example.com`, `recepcion.entrega@example.com` `tecnico.entrega@example.com` y `bloqueo.entrega@example.com`. Si el teléfono ya tiene el autenticador de la cuenta, úsalo para iniciar sesión. Desde `backend/`, emite una autorización con `.\.venv\Scripts\python.exe -m app.enroll_authenticator --workshop demo-entrega --email admin.entrega@example.com`. Repite con los otros correos. Entrega cada autorización al titular de la prueba por el canal de confianza. En el navegador, abre **Vincular o recuperar autenticador**. Copia la clave manualmente en Google Authenticator, elige **Basada en el tiempo**, confirma el primer código y espera el siguiente para iniciar sesión.
+- **Demostrar el bloqueo.** Usa una cuenta sintética adicional, independiente de las tres cuentas de la demostración, con autenticador vinculado. Completa el paso de correo y contraseña. Envía cinco códigos de seis dígitos incorrectos y después uno vigente. El acceso se rechaza durante el bloqueo. La prueba automatizada simula los 15 minutos. Si usas el teléfono, deja el desbloqueo para después y continúa con las cuentas del flujo principal.
+- **Recorrer la primera orden.** Recepción crea o selecciona un cliente y vehículo, registra la orden, corrige la recepción, adjunta dos fotos y asigna al técnico. El técnico registra el diagnóstico y agrega Balatas por $300, Discos de freno por $800 y Mano de obra por $500. Al confirmar, comprueba **Completada**, subtotal **$1,600.00**, IVA **$256.00** y total **$1,856.00 MXN**. Administración genera el original y lo abre en el visor. Para la demostración física, imprime, firma en ambas líneas, digitaliza como PDF y cárgalo desde la misma orden después de revisar ambas firmas.
+- **Cancelar la segunda orden.** Recepción registra otra orden y verifica que tenga un folio distinto. Administración abre el detalle, selecciona **Cancelar orden**, confirma y comprueba que el folio y las evidencias se conservan.
 
 Para ejecutar también la API en Compose, usa estos comandos desde la raíz en lugar del arranque local de Python. Configura `SMTP_HOST=host.docker.internal` cuando el capturador de correo se ejecuta en el host.
 
@@ -117,7 +180,20 @@ DB_PORT=3307 publica MySQL en el host; el contenedor escucha en 3306. La API cor
 
 ## Seguridad y auditoría
 
-Argon2id; contraseñas nuevas de 6–8 caracteres; acceso JWT de diez minutos; refresh rotatorio en cookie HttpOnly y sesión revocable de siete días. Hashes de refresh/CSRF/reset en DB; recuperación de 20 minutos de un uso. Origin y CSRF en refresh/logout, límites por IP, bloqueo tras cinco fallos y protección del último administrador con bloqueos MySQL.
+El servidor verifica la contraseña con Argon2 y luego consume un código TOTP válido antes de emitir el JWT de diez minutos. Ambos pasos comparten el límite por IP y el contador de fallos de la cuenta. El refresh rotatorio usa cookie HttpOnly y una sesión revocable. MySQL conserva hashes de refresh y CSRF, y secretos TOTP cifrados con Fernet. La confirmación y el login consumen el intervalo TOTP aceptado. Se conservan Origin y CSRF en refresh/logout y la protección del último administrador.
+
+### Límites de autenticación
+
+| Variable | Predeterminado | Efecto |
+|---|---:|---|
+| `AUTH_MAX_FAILURES` | 5 | Fallos consecutivos por cuenta del taller antes de iniciar el bloqueo. |
+| `AUTH_LOCK_MINUTES` | 15 | Duración del bloqueo. El primer intento al vencer abre un contador nuevo. |
+| `AUTH_IP_MAX_REQUESTS` | 30 | Solicitudes por IP y ventana. Login tiene un cupo y la configuración y confirmación del autenticador comparten otro. |
+| `AUTH_IP_WINDOW_MINUTES` | 15 | Ventana de los cupos por IP. |
+
+El bloqueo persiste en MySQL y se aplica al login aunque el código sea correcto. Reemplazar el autenticador conserva el bloqueo vigente. Un acceso exitoso reinicia los fallos. El servidor responde `401` con el mismo mensaje para una cuenta bloqueada y para credenciales inválidas. Cuando se agota un cupo por IP devuelve `429` y `Retry-After` en segundos.
+
+La API usa la dirección que entrega Uvicorn. Detrás de un proxy, configura `FORWARDED_ALLOW_IPS` con las direcciones de tus proxies de confianza para distinguir las IP de origen. Cuando Uvicorn no confía en el proxy, todas las solicitudes de esa conexión comparten su IP. Conserva el acceso directo al backend restringido y evita confiar en direcciones arbitrarias.
 
 GET de perfil, usuarios, roles y sesiones también se auditan. Mutaciones y auditoría se confirman juntas. Rechazos HTTP/validación se registran tras rollback. Si la DB está caída no es posible auditar allí: respuesta 503 sin exponer SQL ni secretos. Intentos sin identidad válida registran actor/taller nulos. Los usuarios se desactivan; no se borran. El taller se obtiene del usuario autenticado, nunca del cuerpo del alta.
 

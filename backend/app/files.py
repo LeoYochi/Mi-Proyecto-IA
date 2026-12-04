@@ -24,9 +24,10 @@ def verified_photo(upload):
     if extension not in {'.jpg','.jpeg','.png'} or upload.content_type not in {'image/jpeg','image/png'}:
         raise HTTPException(422, 'La foto debe ser JPG o PNG')
     if upload.size is not None and upload.size > settings.photo_max_bytes:
-        raise HTTPException(422, 'La foto supera el máximo de 5 MB')
+        raise HTTPException(422, 'La foto supera el límite de tamaño permitido')
     content = upload.file.read(settings.photo_max_bytes + 1)
-    if not content or len(content) > settings.photo_max_bytes: raise HTTPException(422, 'Foto vacía o mayor de 5 MB')
+    if not content or len(content) > settings.photo_max_bytes:
+        raise HTTPException(422, 'Foto vacía o mayor al límite de tamaño permitido')
     try:
         with warnings.catch_warnings():
             warnings.simplefilter('error', Image.DecompressionBombWarning)

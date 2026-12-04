@@ -10,7 +10,7 @@ from app import database, main
 from app.config import settings
 from app.models import Audit, Colony, Grant, Municipality, PendingWorkshopRegistration, PostalCode, Role, State, User, Workshop
 from app.security import DEFAULTS, ROLES, passwords
-from conftest import signin
+from conftest import authenticate, provision_code, signin
 
 
 PATH = '/api/auth/register/workshop'
@@ -69,9 +69,9 @@ def test_workshop_signup_creates_admin_roles_and_allows_login(client, signup, wi
     result = signup(photo=image_file() if with_photo else None)
     assert result.status_code == 201, result.text
     credentials = {
-        'email': FORM['account_email'], 'password': FORM['password'], 'workshop_rfc': 'ASN010101AB1',
+        'email': FORM['account_email'], 'password': 'Nueva123', 'workshop_rfc': 'ASN010101AB1',
     }
-    assert client.post('/api/auth/login', json=credentials).status_code == 401
+    assert client.post('/api/auth/login', json={'email': credentials['email'], 'password': credentials['password']}).status_code == 401
     with database.SessionLocal() as db:
         assert db.scalar(select(Workshop).where(Workshop.rfc == credentials['workshop_rfc'])) is None
         assert db.scalar(select(User).where(User.email == credentials['email'])) is None
@@ -80,8 +80,12 @@ def test_workshop_signup_creates_admin_roles_and_allows_login(client, signup, wi
         assert 'password' not in pending.workshop_data
     assert signup.confirm('Nueva123').status_code == 200
     assert signup.confirm().status_code == 400
-    assert client.post('/api/auth/login', json=credentials).status_code == 401
-    login = client.post('/api/auth/login', json=credentials | {'password': 'Nueva123'})
+    assert authenticate(client, credentials['email'], '123456', credentials['password']).status_code == 401
+    with database.SessionLocal() as db:
+        user_id = db.scalar(select(User.id).join(Workshop, Workshop.id == User.workshop_id).where(
+            Workshop.rfc == credentials['workshop_rfc'], User.email == credentials['email'],
+        ))
+    login = authenticate(client, credentials['email'], provision_code(user_id), credentials['password'])
     assert login.status_code == 200
     user = login.json()['user']
     assert user['role'] == 'admin'
@@ -127,9 +131,11 @@ def test_new_workshop_staff_can_work_without_configuring_permissions(client, sig
                         role=admin_role.id, password_hash=passwords.hash(FORM['password'])))
 
     def login(email):
-        response = client.post('/api/auth/login', json={
-            'email': email, 'password': FORM['password'], 'workshop_rfc': 'ASN010101AB1',
-        })
+        with database.SessionLocal() as db:
+            user_id = db.scalar(select(User.id).join(Workshop, Workshop.id == User.workshop_id).where(
+                Workshop.rfc == 'ASN010101AB1', User.email == email,
+            ))
+        response = authenticate(client, email, provision_code(user_id), FORM['password'])
         assert response.status_code == 200
         return {'Authorization': 'Bearer ' + response.json()['access_token']}
 

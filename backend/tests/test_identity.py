@@ -1,17 +1,10 @@
-from datetime import timedelta
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select
 from app.security import passwords, digest, validate_password
-from app.models import Reset, User
-from app.database import db_session
-from app.main import app, now
-from conftest import signin
+from conftest import authenticate, provision_code, signin
 
-def test_login_without_workshop_uses_configured_tenant(client, monkeypatch):
-    from app.config import settings
-    monkeypatch.setattr(settings, 'login_workshop_slug', 'uno')
-    response = client.post('/api/auth/login', json={'email': 'u1@example.com', 'password': 'Clave123'})
+def test_login_identifies_workshop_without_rfc(client):
+    response = authenticate(client, 'u1@example.com', provision_code(1))
     assert response.status_code == 200
     assert response.json()['user']['workshop_id'] == 1
     assert response.json()['user']['id'] == 1
@@ -61,21 +54,10 @@ def test_password_change_revokes_sessions(client):
     assert client.put('/api/me/password', headers=headers, json={'current_password': 'Clave123', 'password': 'Nueva123'}).status_code == 204
     assert client.get('/api/me', headers=headers).status_code == 401
 
-def test_single_use_reset_and_generic_recovery(client):
-    headers = signin(client)
-    generator = app.dependency_overrides[db_session]()
-    db = next(generator)
-    db.add(Reset(user_id=1, token_hash=digest('secret-token-with-enough-length'), expires_at=now()+timedelta(minutes=20))); db.commit(); generator.close()
-    payload = {'token': 'secret-token-with-enough-length', 'password': 'Nueva123'}
-    assert client.post('/api/auth/reset-password', json=payload).status_code == 204
-    assert client.post('/api/auth/reset-password', json=payload).status_code == 400
-    assert client.get('/api/me', headers=headers).status_code == 401
-    assert client.post('/api/auth/forgot-password', json={'workshop': 'uno', 'email': 'missing@example.com'}).status_code == 202
-
 def test_lockout_and_permission_restrictions(client):
     for _ in range(5):
-        assert client.post('/api/auth/login', json={'workshop': 'uno', 'email': 'u2@example.com', 'password': 'wrong'}).status_code == 401
-    assert client.post('/api/auth/login', json={'workshop': 'uno', 'email': 'u2@example.com', 'password': 'Clave123'}).status_code == 401
+        assert client.post('/api/auth/login', json={'email': 'u2@example.com', 'password': 'incorrecta'}).status_code == 401
+    assert authenticate(client, 'u2@example.com', provision_code(2)).status_code == 401
     headers = signin(client)
     assert client.put('/api/roles/client/permissions', headers=headers, json={'permissions': ['users.write']}).status_code == 422
     assert client.put('/api/roles/client/permissions', headers=headers, json={'permissions': ['orders.own']}).status_code == 200

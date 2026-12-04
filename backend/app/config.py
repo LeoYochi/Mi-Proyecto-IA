@@ -20,12 +20,19 @@ class Settings(BaseSettings):
     db_password: SecretStr
     db_name: str = Field(default='taller', pattern=r'^[A-Za-z0-9_]+$')
     jwt_secret: SecretStr
+    totp_encryption_key: SecretStr | None = None
+    auth_max_failures: int = Field(default=5, ge=1, le=100)
+    auth_lock_minutes: int = Field(default=15, ge=1, le=1440)
+    auth_ip_max_requests: int = Field(default=30, ge=1, le=10000)
+    auth_ip_window_minutes: int = Field(default=15, ge=1, le=1440)
     cors_origins: list[str] = Field(default_factory=lambda: DEV_ORIGINS.copy())
     web_origin: str = 'http://localhost:5173'
     login_workshop_slug: str | None = None
     cookie_secure: bool = True
     upload_dir: Path = Path(__file__).resolve().parents[1] / 'uploads' / 'workshops'
     photo_max_bytes: int = 5 * 1024 * 1024
+    order_evidence_request_max_bytes: int = Field(default=25 * 1024 * 1024, ge=1)
+    signed_pdf_max_bytes: int = Field(default=20 * 1024 * 1024, ge=1, le=30 * 1024 * 1024)
     smtp_host: str = 'localhost'
     smtp_port: int = 1025
     smtp_user: str = ''

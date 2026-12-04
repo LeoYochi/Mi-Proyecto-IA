@@ -16,6 +16,7 @@ TAGS = [
         (SHOP, 'Administración de talleres y sus fotos.'),
         (CLIENT, 'Fichas de clientes del taller.'),
         (VEHICLE, 'Vehículos, propietarios y consultas.'),
+        ('Órdenes', 'Recepción y consulta de órdenes del taller.'),
         (POSTAL, 'Catálogo local de domicilios en México.'),
         (HEALTH, 'Estado del proceso de la API.'),
     )
@@ -24,12 +25,13 @@ HUMAN = 'Cualquier rol humano con sesión válida'
 PUBLIC = 'Público'
 ERRORS = {
     400: ('Solicitud rechazada', {'detail': 'Enlace inválido o vencido'}),
+    413: ('La solicitud supera el límite', {'detail': 'El cuerpo de la solicitud supera el límite'}),
     401: ('Identidad inválida o vencida', {'detail': 'Sesión inválida o vencida'}),
     403: ('Acceso denegado', {'detail': 'Tu rol no permite realizar esta acción'}),
     404: ('Recurso inexistente o fuera del alcance', {'detail': 'Recurso no encontrado'}),
     409: ('Conflicto con el estado o los datos existentes', {'detail': 'El registro ya existe'}),
     422: ('Datos inválidos', {'detail': [{'loc': ['body', 'email'], 'type': 'value_error', 'msg': 'Correo inválido'}]}),
-    429: ('Límite de intentos alcanzado', {'detail': 'Demasiados intentos. Intenta en 15 minutos'}),
+    429: ('Límite de intentos alcanzado', {'detail': 'Demasiados intentos. Intenta más tarde.'}),
     503: ('Servicio no disponible', {'detail': 'Servicio de datos temporalmente no disponible. Intenta de nuevo.'}),
 }
 
@@ -65,6 +67,45 @@ USER_EXAMPLE = {'name': 'Ana Ejemplo', 'email': 'ana@example.com', 'role': 'rece
 
 # Etiqueta, resumen, alcance, respuesta, errores adicionales y ejemplo de entrada.
 OPERATIONS = {
+    'archive_signed_order': ('Órdenes', 'Archivar el PDF firmado físicamente', 'Administrador y Recepcionista con permiso efectivo',
+                             out.SignedOrderDocumentView, (404, 409, 413, 422), {'file': 'escaneo.pdf', 'confirmed': True}),
+    'read_signed_order': ('Órdenes', 'Visualizar o descargar el PDF firmado archivado',
+                          'Administrador y Recepcionista con permiso efectivo', out.OrderPDFResponse, (404, 422), None),
+    'issue_order_document': ('Órdenes', 'Emitir o recuperar el original PDF definitivo', 'Administrador con orders.assigned',
+                             out.OrderDocumentView, (404, 409, 422), {}),
+    'read_order_document': ('Órdenes', 'Visualizar o descargar el PDF definitivo', 'Administrador y Recepcionista con permiso efectivo',
+                            out.OrderPDFResponse, (404, 422), None),
+    'diagnose_work_order': ('Órdenes', 'Guardar diagnóstico y costos definitivos en MXN y completar la orden',
+                            'Técnico activo asignado con orders.assigned', out.WorkOrderDetail, (404, 409, 413, 422),
+                            {'description': 'Desgaste en las pastillas delanteras',
+                             'concepts': [{'description': 'Balatas', 'cost': '300.00'}]}),
+    'cancel_work_order': ('Órdenes', 'Cancelar una orden activa', 'Administrador con orders.assigned',
+                          out.WorkOrderDetail, (404, 409, 422), {'reason': 'El cliente retiró el vehículo'}),
+    'update_order_intake': ('Órdenes', 'Corregir los datos de recepción', 'Recepcionista con orders.open',
+                            out.WorkOrderDetail, (404, 409, 422),
+                            {'intake_at': '2025-01-01T12:00:00Z', 'intake_mileage': 12500, 'reason': 'Ruido al frenar', 'observations': ''}),
+    'list_order_mechanics': ('Órdenes', 'Consultar técnicos disponibles', 'Recepcionista con orders.open',
+                             out.Items[out.OrderMechanic], (), None),
+    'assign_order_mechanic': ('Órdenes', 'Asignar o reasignar un mecánico', 'Recepcionista con orders.open',
+                              out.WorkOrderDetail, (404, 409, 422), {'mechanic_id': 1}),
+    'upload_order_evidence': ('Órdenes', 'Cargar evidencias JPG o PNG', 'Recepcionista con orders.open',
+                              out.Items[out.OrderEvidence], (404, 409, 413, 422), {'photos': ['imagen.jpg', 'imagen.png']}),
+    'list_order_evidence': ('Órdenes', 'Consultar la galería autorizada', 'Administrador, Recepcionista y Técnico asignado',
+                            out.Page[out.OrderEvidence], (404, 422), None),
+    'read_order_evidence': ('Órdenes', 'Consultar una imagen privada', 'Administrador, Recepcionista y Técnico asignado',
+                            FileResponse, (404, 422), None),
+    'delete_order_evidence': ('Órdenes', 'Eliminar evidencia de una orden activa', 'Recepcionista con orders.open',
+                              None, (404, 409, 422), None),
+    'create_work_order': ('Órdenes', 'Registrar la recepción de un vehículo', 'Recepcionista con orders.open',
+                          out.WorkOrderDetail, (404, 409, 422),
+                          {'client_id': 1, 'vehicle_id': 1, 'intake_at': '2025-01-01T12:00:00Z',
+                           'intake_mileage': 12500, 'reason': 'Ruido al frenar', 'observations': ''}),
+    'list_work_orders': ('Órdenes', 'Buscar y listar las órdenes autorizadas',
+                         'Administrador, Recepcionista y Técnico asignado con permiso efectivo',
+                         out.Page[out.WorkOrderSummary], (422,), None),
+    'read_work_order': ('Órdenes', 'Consultar una orden autorizada',
+                        'Administrador, Recepcionista y Técnico asignado con permiso efectivo',
+                        out.WorkOrderDetail, (404, 422), None),
     'health': (HEALTH, 'Consultar salud', PUBLIC, out.Health, (), None),
     'registration_csrf': (AUTH, 'Obtener protección CSRF para registro', PUBLIC, out.RegistrationCsrf, (), None),
     'registration_postal': (POSTAL, 'Consultar código postal durante el registro', PUBLIC, out.PostalCatalog, (404, 422, 429), None),
@@ -74,14 +115,18 @@ OPERATIONS = {
                         {'name': 'Ana Ejemplo', 'email': 'ana@example.com', 'workshop_rfc': WORKSHOP['rfc'], **PASSWORD}),
     'confirm_workshop_email': (AUTH, 'Confirmar correo y activar el taller', PUBLIC, out.Confirmation, (400, 409, 422, 429), {'token': TOKEN, **PASSWORD}),
     'confirm_client_email': (AUTH, 'Confirmar correo y vincular la ficha de cliente', PUBLIC, out.Confirmation, (400, 422, 429), {'token': TOKEN, **PASSWORD}),
-    'login': (AUTH, 'Iniciar sesión y emitir cookies de renovación', PUBLIC, out.LoginResult, (401, 422, 429),
-              {'email': 'ana@example.com', 'password': PASSWORD['password'], 'workshop_rfc': WORKSHOP['rfc']}),
+    'login': (AUTH, 'Validar contraseña y emitir un desafío provisional', PUBLIC, out.LoginChallengeResult, (401, 422, 429),
+              {'email': 'ana@example.com', 'password': 'Ficticia'}),
+    'verify_login': (AUTH, 'Validar el desafío con TOTP y abrir sesión', PUBLIC, out.LoginResult, (401, 422, 429),
+                     {'challenge': 'A' * 43, 'code': '012345'}),
+    'cancel_login': (AUTH, 'Invalidar un desafío de inicio de sesión', PUBLIC, None, (422,),
+                     {'challenge': 'A' * 43}),
+    'totp_setup': (AUTH, 'Obtener clave de configuración con autorización de operador', PUBLIC,
+                   out.AuthenticatorSetup, (401, 422, 429), {'token': 'A' * 43}),
+    'totp_confirm': (AUTH, 'Confirmar el autenticador con un código TOTP', PUBLIC,
+                     None, (401, 422, 429), {'token': 'A' * 43, 'code': '012345'}),
     'refresh': (AUTH, 'Renovar la sesión y rotar las cookies', HUMAN, out.LoginResult, (), None),
     'logout': (AUTH, 'Cerrar la sesión actual', HUMAN, None, (), None),
-    'forgot': (AUTH, 'Solicitar un enlace de recuperación', PUBLIC, out.Message, (422, 429),
-               {'workshop': 'taller-ejemplo', 'email': 'ana@example.com'}),
-    'reset': (AUTH, 'Establecer contraseña mediante un enlace de recuperación', PUBLIC, None, (400, 422, 429),
-              {'token': TOKEN, 'password': PASSWORD['password']}),
     'me': (AUTH, 'Consultar perfil y permisos propios', HUMAN, out.Profile, (), None),
     'change_password': (AUTH, 'Cambiar contraseña y revocar sesiones propias', HUMAN, None, (400, 422), {'current_password': 'Anterior', 'password': 'Ficticia'}),
     'sessions': (AUTH, 'Listar sesiones propias', HUMAN, list[out.SessionView], (), None),
@@ -132,7 +177,8 @@ DETAILS = {
     'registration_csrf': 'Envía la cookie HttpOnly registration_csrf y el valor para el encabezado X-CSRF-Token.',
     'register_client': 'Requiere una ficha coincidente y activa. Usa antes el endpoint de CSRF y envía X-CSRF-Token.',
     'register_workshop': 'Envía multipart/form-data y X-CSRF-Token. El taller se activa al confirmar el correo del administrador.',
-    'login': 'El JSON contiene un access token Bearer. El navegador recibe refresh (HttpOnly) y csrf.',
+    'login': 'El desafío dura tres minutos. Si hay varias cuentas válidas, selecciona un taller de la respuesta. Este paso no emite sesión.',
+    'verify_login': 'Envía workshop_choice cuando el desafío tenga más de un taller. El navegador recibe refresh (HttpOnly) y csrf al verificar.',
     'refresh': 'Exige la cookie HttpOnly refresh y X-CSRF-Token con el valor de la cookie csrf. El origen debe estar permitido.',
     'logout': 'Exige la cookie HttpOnly refresh y X-CSRF-Token con el valor de la cookie csrf. El origen debe estar permitido.',
     'change_status': 'El permiso clients.deactivate también es necesario si el estado actual o solicitado es inactivo.',
@@ -170,6 +216,9 @@ def operation(name, body=None, *, multipart=False, photo=False, json_body=False)
         for code in sorted(codes)
     }
     options = dict(tags=[tag], operation_id=name, summary=summary, description=description, responses=responses)
+    if 429 in responses:
+        responses[429]['headers'] = {'Retry-After': {'schema': {'type': 'integer', 'minimum': 1},
+                                                     'description': 'Segundos restantes antes de reintentar.'}}
     if body is not None:
         schema = body.model_json_schema()
         content = {}
@@ -181,7 +230,12 @@ def operation(name, body=None, *, multipart=False, photo=False, json_body=False)
                 properties['photo'] = {'type': 'string', 'format': 'binary', 'description': 'Imagen JPEG o PNG opcional.'}
             content['multipart/form-data'] = {'schema': {**schema, 'properties': properties}}
         options['openapi_extra'] = {'requestBody': {'required': True, 'content': content}}
-    if model is FileResponse:
+    if model is out.OrderPDFResponse:
+        options['response_class'] = model
+        responses[200] = {'description': 'PDF original autorizado', 'content': {
+            'application/pdf': {'schema': {'type': 'string', 'format': 'binary'}},
+        }}
+    elif model is FileResponse:
         options['response_class'] = FileResponse
         responses[200] = {'description': 'Imagen autorizada', 'content': {
             media: {'schema': {'type': 'string', 'format': 'binary'}} for media in ('image/jpeg', 'image/png')
@@ -204,7 +258,7 @@ def enrich_schema(schema):
         for endpoint in path.values():
             name = endpoint['operationId']
             body = OPERATIONS[name][5]
-            if body:
+            if body is not None:
                 for media in endpoint['requestBody']['content'].values():
                     media['example'] = body
             if name in SESSION_CSRF | REGISTRATION_CSRF:

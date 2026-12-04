@@ -17,13 +17,17 @@ test('registro muestra errores por campo, vuelve al login y permite consultar Mi
       token: 'token-sintetico-de-verificacion', password: 'Clave123', password_confirmation: 'Clave123'
     })
     return route.fulfill({ json: {
-      email: 'juan@example.com', workshop_rfc: 'ASL010101AB1', message: 'Correo confirmado. Ya puedes iniciar sesión.'
+      email: 'juan@example.com', workshop_rfc: 'ASL010101AB1', message: 'Correo confirmado. Solicita a un operador la vinculación de tu autenticador.'
     } })
   })
   await page.route('**/api/auth/login', route => {
     expect(route.request().postDataJSON()).toEqual({
-      email: 'juan@example.com', password: 'Clave123', workshop_rfc: 'ASL010101AB1'
+      email: 'juan@example.com', password: 'Clave123'
     })
+    return route.fulfill({ json: { challenge: 'desafio-sintetico', workshops: [] } })
+  })
+  await page.route('**/api/auth/login/verify', route => {
+    expect(route.request().postDataJSON()).toEqual({ challenge: 'desafio-sintetico', code: '012345' })
     return route.fulfill({ json: { access_token: 'test', user: account } })
   })
   await page.route('**/api/me/sessions', route => route.fulfill({ json: [] }))
@@ -56,11 +60,14 @@ test('registro muestra errores por campo, vuelve al login y permite consultar Mi
   await page.getByLabel('Confirmar contraseña').fill('Clave123')
   await page.getByRole('button', { name: 'Confirmar correo' }).click()
   await expect(page).toHaveURL(/login$/)
-  await expect(page.getByText('Correo confirmado. Ya puedes iniciar sesión.')).toBeVisible()
+  await expect(page.getByText('Correo confirmado. Solicita a un operador la vinculación de tu autenticador.')).toBeVisible()
   await expect(page.getByLabel('Correo electrónico')).toHaveValue('juan@example.com')
   await expect(page.getByLabel(/RFC del taller/)).toHaveCount(0)
   await page.getByLabel('Contraseña', { exact: true }).fill('Clave123')
   await page.getByRole('button', { name: 'Iniciar sesión' }).click()
+  await expect(page).toHaveURL(/login\/verificacion$/)
+  await page.getByLabel('Código de Google Authenticator').fill('012345')
+  await page.getByRole('button', { name: 'Verificar código' }).click()
   await page.getByRole('button', { name: 'Abrir navegación' }).click()
   await page.getByRole('link', { name: 'Mis vehículos' }).click()
   await expect(page.getByRole('cell', { name: 'ABC123' })).toBeVisible()
@@ -90,7 +97,7 @@ test('Registro de taller completa el domicilio y confirma por correo antes de in
       token: 'token-sintetico-de-verificacion', password: 'Nueva123', password_confirmation: 'Nueva123'
     })
     return route.fulfill({ json: {
-      email: 'ana@example.com', workshop_rfc: 'ASN010101AB1', message: 'Correo confirmado. Ya puedes iniciar sesión.'
+      email: 'ana@example.com', workshop_rfc: 'ASN010101AB1', message: 'Correo confirmado. Solicita a un operador la vinculación de tu autenticador.'
     } })
   })
 
@@ -118,7 +125,7 @@ test('Registro de taller completa el domicilio y confirma por correo antes de in
   await page.getByLabel('Confirmar contraseña').fill('Nueva123')
   await page.getByRole('button', { name: 'Confirmar correo' }).click()
   await expect(page).toHaveURL(/login$/)
-  await expect(page.getByText('Correo confirmado. Ya puedes iniciar sesión.')).toBeVisible()
+  await expect(page.getByText('Correo confirmado. Solicita a un operador la vinculación de tu autenticador.')).toBeVisible()
   await expect(page.getByLabel('Correo electrónico')).toHaveValue('ana@example.com')
   await expect(page.getByLabel(/RFC del taller/)).toHaveCount(0)
 })

@@ -1,15 +1,44 @@
 import { test, expect } from '@playwright/test'
-test('páginas públicas y validación de recuperación', async ({ page }) => {
+
+test('login informa la espera del límite IP sin atribuirla a una cuenta', async ({ page }) => {
+  await page.route('**/api/auth/refresh', route => route.fulfill({ status: 401 }))
+  await page.route('**/api/auth/login', route => route.fulfill({
+    status: 429, headers: { 'Retry-After': '45' }, json: { detail: 'Demasiados intentos.' }
+  }))
+  await page.goto('/login')
+  await page.getByLabel('Correo electrónico').fill('admin@example.com')
+  await page.getByLabel('Contraseña', { exact: true }).fill('Clave123')
+  await page.getByRole('button', { name: 'Iniciar sesión', exact: true }).click()
+  await expect(page.getByText('Demasiados intentos. Vuelve a intentarlo en 45 segundos.')).toBeVisible()
+})
+
+test('páginas públicas y configuración manual del autenticador', async ({ page }) => {
+  const token = 'A'.repeat(43)
+  await page.route('**/api/auth/refresh', route => route.fulfill({ status: 401 }))
+  await page.route('**/api/auth/totp/setup', route => {
+    expect(route.request().postDataJSON()).toEqual({ token })
+    return route.fulfill({ json: { secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' } })
+  })
+  await page.route('**/api/auth/totp/confirm', route => {
+    expect(route.request().postDataJSON()).toEqual({ token, code: '012345' })
+    return route.fulfill({ status: 204 })
+  })
   await page.goto('/login')
   await expect(page.getByRole('heading', { name: 'Iniciar sesión', exact: true })).toBeVisible()
-  await expect(page.getByLabel('Clave del taller')).toHaveCount(0)
+  await expect(page.getByLabel('Contraseña', { exact: true })).toBeVisible()
+  await expect(page.getByLabel('Código de Google Authenticator')).toHaveCount(0)
+  await expect(page.getByLabel('RFC del taller')).toHaveCount(0)
   await page.screenshot({ path: 'test-results/login-desktop.png', fullPage: true })
-  await page.getByRole('link', { name: 'Olvidé mi contraseña' }).click()
+  await page.getByRole('link', { name: 'Vincular o recuperar autenticador' }).click()
   await expect(page).toHaveURL(/recuperar/)
-  await page.getByRole('button', { name: 'Enviar enlace' }).click()
-  await expect(page.getByText('Campo obligatorio').first()).toBeVisible()
-  await page.goto('/restablecer')
-  await expect(page.getByRole('button', { name: 'Guardar contraseña' })).toBeDisabled()
+  const setup = page.getByRole('button', { name: 'Obtener clave de configuración' })
+  await expect(setup).toBeDisabled()
+  await page.getByLabel('Autorización de configuración').fill(token)
+  await setup.click()
+  await expect(page.getByLabel('Clave de configuración', { exact: true })).toHaveValue('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ')
+  await page.getByLabel('Código de Google Authenticator').fill('012345')
+  await page.getByRole('button', { name: 'Confirmar vinculación' }).click()
+  await expect(page.getByText(/Autenticador vinculado/)).toBeVisible()
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/login')
   await expect(page.getByRole('button', { name: 'Iniciar sesión', exact: true })).toBeVisible()
@@ -17,10 +46,10 @@ test('páginas públicas y validación de recuperación', async ({ page }) => {
   await page.screenshot({ path: 'test-results/login-mobile.png', fullPage: true })
 })
 test('admin: login, usuarios, roles y sesiones contra API real', async ({ page }) => {
-  test.skip(!process.env.E2E_PASSWORD, 'Configura E2E_EMAIL y E2E_PASSWORD; requiere API/MySQL activos y taller de login configurado')
+  test.skip(!process.env.E2E_PASSWORD || !process.env.E2E_TOTP_CODE, 'Configura E2E_EMAIL, E2E_PASSWORD y E2E_TOTP_CODE con un código vigente de un administrador de prueba')
   await page.goto('/login')
   await page.getByLabel('Correo electrónico').fill(process.env.E2E_EMAIL)
-  await page.getByLabel('Contraseña', { exact: true }).fill(process.env.E2E_PASSWORD)
+  await page.getByLabel('Código de Google Authenticator').fill(process.env.E2E_TOTP_CODE)
   await page.getByRole('button', { name: 'Iniciar sesión', exact: true }).click()
   await expect(page).toHaveURL(/usuarios$/)
   await expect(page.getByRole('heading', { name: 'Usuarios del taller' })).toBeVisible()

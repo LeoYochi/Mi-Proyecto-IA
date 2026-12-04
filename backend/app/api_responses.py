@@ -1,7 +1,9 @@
 """Contratos de salida de los endpoints públicos del proyecto."""
 from datetime import datetime
-from typing import Generic, TypeVar
+from decimal import Decimal
+from typing import Generic, Literal, TypeVar
 
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 
@@ -16,6 +18,10 @@ class Confirmation(Message):
 
 class RegistrationCsrf(BaseModel):
     csrf_token: str
+
+
+class AuthenticatorSetup(BaseModel):
+    secret: str
 
 
 class Health(BaseModel):
@@ -35,6 +41,7 @@ class UserView(BaseModel):
 
 class SessionUser(UserView):
     workshop_status: str
+    work_orders: bool = False
 
 
 class Profile(SessionUser):
@@ -46,12 +53,128 @@ class LoginResult(BaseModel):
     user: SessionUser
 
 
+class LoginWorkshopOption(BaseModel):
+    id: str
+    name: str
+    rfc: str | None
+
+
+class LoginChallengeResult(BaseModel):
+    challenge: str
+    expires_in: int
+    workshops: list[LoginWorkshopOption]
+
+
 class SessionView(BaseModel):
     id: str
     agent: str
     created_at: datetime
     expires_at: datetime
     current: bool
+
+
+class WorkOrderSummary(BaseModel):
+    id: int
+    folio: str
+    client_id: int
+    client_name: str
+    vehicle_id: int
+    vehicle_plate: str
+    vehicle_brand: str
+    vehicle_model: str
+    intake_at: datetime
+    status: Literal['activa', 'completada', 'cancelada']
+    mechanic_id: int | None
+    mechanic_name: str | None
+    document_status: Literal['pending_original', 'pending_signed', 'archived'] | None = None
+
+
+class WorkOrderDiagnosis(BaseModel):
+    description: str
+    mechanic_id: int
+    diagnosed_at: datetime
+
+
+class WorkOrderCancellation(BaseModel):
+    reason: str
+    administrator_id: int
+    cancelled_at: datetime
+
+
+class OrderConceptView(BaseModel):
+    id: int
+    description: str
+    cost: Decimal
+    created_at: datetime
+
+
+class OrderPricingView(BaseModel):
+    concepts: list[OrderConceptView]
+    subtotal: Decimal
+    tax_rate: Decimal
+    tax: Decimal
+    total: Decimal
+
+
+class OrderDocumentView(BaseModel):
+    id: int
+    order_id: int
+    issued_by_id: int
+    administrator_name: str
+    client_name: str
+    issued_at: datetime
+    version: int
+    sha256: str
+    filename: str
+
+
+class OrderPDFResponse(Response):
+    media_type = 'application/pdf'
+
+
+class SignedOrderDocumentView(BaseModel):
+    id: int
+    order_id: int
+    original_document_id: int
+    original_version: int
+    original_filename: str
+    media_type: Literal['application/pdf']
+    size_bytes: int
+    sha256: str
+    uploaded_by_id: int
+    uploaded_by_name: str
+    uploaded_at: datetime
+    filename: str
+
+
+class WorkOrderDetail(WorkOrderSummary):
+    received_by_id: int
+    received_by_name: str
+    intake_mileage: int
+    reason: str
+    observations: str
+    created_at: datetime
+    updated_at: datetime
+    diagnosis: WorkOrderDiagnosis | None = None
+    cancellation: WorkOrderCancellation | None = None
+    pricing: OrderPricingView | None = None
+    document: OrderDocumentView | None = None
+    signed_document: SignedOrderDocumentView | None = None
+    signed_pdf_max_bytes: int | None = None
+
+
+class OrderMechanic(BaseModel):
+    id: int
+    name: str
+
+
+class OrderEvidence(BaseModel):
+    id: int
+    order_id: int
+    media_type: Literal['image/jpeg', 'image/png']
+    size_bytes: int
+    uploaded_by_id: int
+    uploaded_at: datetime
 
 
 T = TypeVar('T')

@@ -5,7 +5,7 @@ from sqlalchemy import select
 from app import database, main
 from app.models import Audit, Client, ClientEmailVerification, User, Workshop
 from app.security import digest
-from conftest import signin
+from conftest import authenticate, provision_code, signin
 
 
 RFC = 'ASL010101AB1'
@@ -55,7 +55,7 @@ def test_register_links_client_only_after_email_confirmation(client, registratio
     result = registration(workshop_rfc=OTHER_RFC.lower(), name='  JUAN   PÉREZ ')
     assert result.status_code == 201, result.text
     credentials = {
-        'workshop_rfc': OTHER_RFC, 'email': 'juan@example.com', 'password': 'Clave123',
+        'email': 'juan@example.com', 'password': 'Nueva123',
     }
     assert client.post('/api/auth/login', json=credentials).status_code == 401
     assert client.get('/api/me/vehicles').status_code == 401
@@ -73,8 +73,8 @@ def test_register_links_client_only_after_email_confirmation(client, registratio
     confirmation = {'token': secret, 'password': 'Nueva123', 'password_confirmation': 'Nueva123'}
     assert client.post('/api/auth/confirm-client-email', json=confirmation).status_code == 200
     assert client.post('/api/auth/confirm-client-email', json=confirmation).status_code == 400
-    assert client.post('/api/auth/login', json=credentials).status_code == 401
-    login = client.post('/api/auth/login', json={**credentials, 'password': confirmation['password']})
+    assert authenticate(client, credentials['email'], '123456', credentials['password']).status_code == 401
+    login = authenticate(client, credentials['email'], provision_code(pending.user_id), confirmation['password'])
     assert login.status_code == 200
     user = login.json()['user']
     assert (user['role'], user['workshop_id']) == ('client', 2)

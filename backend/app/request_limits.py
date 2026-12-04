@@ -1,3 +1,5 @@
+import re
+
 from anyio import fail_after
 from starlette.responses import JSONResponse
 
@@ -5,18 +7,26 @@ from .config import settings
 
 BODY_TIMEOUT_SECONDS = 15
 MULTIPART_OVERHEAD_BYTES = 256 * 1024
+ORDER_DIAGNOSIS_MAX_BYTES = 512 * 1024
 
 
 class RequestBodyLimit:
-    def __init__(self, app):
+    def __init__(self, app, config=settings):
         self.app = app
+        self.config = config
 
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http' or scope['method'] not in {'POST', 'PUT', 'PATCH', 'DELETE'}:
             await self.app(scope, receive, send)
             return
 
-        limit = settings.photo_max_bytes + MULTIPART_OVERHEAD_BYTES
+        limit = self.config.photo_max_bytes + MULTIPART_OVERHEAD_BYTES
+        if scope['method'] == 'POST' and re.fullmatch(r'/api/orders/[0-9]+/evidence/?', scope.get('path', '')):
+            limit = self.config.order_evidence_request_max_bytes
+        if scope['method'] == 'POST' and re.fullmatch(r'/api/orders/[0-9]+/diagnosis/?', scope.get('path', '')):
+            limit = ORDER_DIAGNOSIS_MAX_BYTES
+        if scope['method'] == 'POST' and re.fullmatch(r'/api/orders/[0-9]+/document/signed/?', scope.get('path', '')):
+            limit = self.config.signed_pdf_max_bytes + MULTIPART_OVERHEAD_BYTES
         lengths = [value for key, value in scope['headers'] if key == b'content-length']
         if lengths:
             try:

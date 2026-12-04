@@ -31,11 +31,12 @@ async function exit() { try { await logout(); await router.push('/login') } catc
         <v-list-item @click="exit" prepend-icon="mdi-logout" title="Cerrar sesión" />
         <v-list-item v-if="['admin','receptionist','advisor','technician'].includes(auth.user.role)" to="/vehiculos" prepend-icon="mdi-car-search-outline" title="Consultar vehículos" />
         <v-list-item v-if="auth.user.role === 'client'" to="/mis-vehiculos" prepend-icon="mdi-car-search-outline" title="Mis vehículos" />
+        <v-list-item v-if="auth.user.work_orders" to="/ordenes" prepend-icon="mdi-clipboard-text-outline" title="Órdenes de trabajo" />
       </v-list>
     </v-navigation-drawer>
     <v-main><v-container class="py-8" style="max-width: 1180px">
       <v-alert v-if="error" type="error" closable @click:close="error = ''" class="mb-4">{{ error }}</v-alert>
-      <div class="text-overline text-primary mb-2">FASE 1 / {{ route.meta.module || 'M01' }}</div>
+      <div class="text-overline text-primary mb-2">{{ route.meta.module === 'M03' ? 'M03' : `FASE 1 / ${route.meta.module || 'M01'}` }}</div>
       <h1 class="text-h4 font-weight-bold mb-6">{{ route.meta.title }}</h1>
       <router-view :key="route.path" />
     </v-container></v-main>

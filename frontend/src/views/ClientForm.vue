@@ -73,7 +73,7 @@ async function save(confirmed = false) {
     }
     if (!editing && confirmed) body.confirm_duplicates = true
     const result = await api(editing ? `/clients/${route.params.id}` : '/clients', editing ? 'PUT' : 'POST', body)
-    if (!editing) await router.push(`/clientes/${result.id}/editar`)
+    if (!editing) await router.push({ path: `/clientes/${result.id}/editar`, query: route.query.orden === '1' ? { orden: '1' } : {} })
     else { data.value = {...data.value, ...result}; message.value = 'Datos del cliente actualizados.' }
   } catch(e) {
     error.value = e.message
@@ -139,7 +139,10 @@ async function onVehicleUpdated() {
       <v-text-field v-model="data.name" label="Nombre completo del cliente" maxlength="120" :rules="[v => v.trim().length >= 2 || 'Mínimo dos caracteres']" />
       <v-text-field v-model="data.email" label="Email del cliente" type="email" :rules="[v => !!v?.trim() || 'Campo obligatorio', v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v?.trim()) || 'Email inválido']" />
       <v-text-field v-model="data.phone" label="Teléfono del cliente" maxlength="20" :rules="[v => !!v?.trim() || 'Campo obligatorio']" />
-      <v-btn color="primary" type="submit" :loading="busy" :disabled="!loaded">{{ editing ? 'Actualizar datos del cliente' : 'Guardar cliente' }}</v-btn><v-btn to="/clientes" variant="text" class="ml-2">Volver a clientes</v-btn>
+      <v-btn color="primary" type="submit" :loading="busy" :disabled="!loaded">{{ editing ? 'Actualizar datos del cliente' : 'Guardar cliente' }}</v-btn>
+      <v-btn v-if="route.query.orden === '1' && auth.user.work_orders && auth.user.role === 'receptionist'"
+        :to="{ path: '/ordenes/nueva', query: editing ? { cliente: route.params.id } : {} }" variant="text" class="ml-2">Volver a la orden</v-btn>
+      <v-btn v-else to="/clientes" variant="text" class="ml-2">Volver a clientes</v-btn>
     </v-form>
   </v-card>
   <template v-if="editing && loaded">

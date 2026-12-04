@@ -3,10 +3,12 @@ import smtplib
 import ssl
 from contextlib import contextmanager
 from email.message import EmailMessage
+from math import ceil
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
 from uuid import uuid4
 import jwt
+from cryptography.fernet import Fernet
 from fastapi import APIRouter, FastAPI, Depends, HTTPException, Request, Response, BackgroundTasks
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,7 +22,7 @@ from starlette.datastructures import UploadFile
 from .config import Settings, settings
 from .database import db_session
 from .models import Client, ClientEmailVerification, User, Workshop, Session, Reset, Audit, Grant, RateBucket, Role
-from .models import ClientEmailResend, PendingWorkshopRegistration
+from .models import AuthenticatorEnrollment, ClientEmailResend, LoginChallenge, PendingWorkshopRegistration, UserAuthenticator
 from .authorization import permission_dependency
 from .audit_session import AuditedSession
 from .security import ROLES, PERMISSIONS, configurable_permissions, passwords, digest, validate_password
@@ -33,6 +35,8 @@ from .validation import clean_name, normalize_name, normalize_rfc
 from .validation_errors import safe_validation_errors
 from .api_contract import TAGS, operation
 from .swagger import install_openapi
+from .totp import consume_code, decrypt_secret, matching_step
+from .work_orders import can_read_work_orders, register_work_orders
 
 api_router = APIRouter()
 
@@ -53,23 +57,36 @@ def now(): return datetime.now(timezone.utc).replace(tzinfo=None)
 def audit(db, action, user=None, target='', workshop_id=None):
     db.add(Audit(action=action, actor_id=user.id if user else None,
                  workshop_id=user.workshop_id if user else workshop_id, target=str(target)))
-def rate_limit(db, request, scope, limit, *, subject=None):
+def rate_limit(db, request, scope, limit, *, subject=None, window_minutes=15):
     # El ámbito público usa la dirección de la conexión y el autenticado su propia clave.
     identity = subject if subject is not None else (request.client.host if request.client else 'unknown')
     key = digest(scope + ':' + identity)
-    bucket = db.scalar(select(RateBucket).where(RateBucket.key == key).with_for_update())
-    if not bucket:
-        db.add(RateBucket(key=key, hits=1, expires_at=now()+timedelta(minutes=15)))
+    moment = now()
+    expires_at = moment + timedelta(minutes=window_minutes)
+    if db.scalar(select(RateBucket.key).where(RateBucket.key == key)) is None:
+        db.add(RateBucket(key=key, hits=1, expires_at=expires_at))
         try: db.commit()
         except IntegrityError:
             db.rollback()
-            return rate_limit(db, request, scope, limit, subject=subject)
+            return rate_limit(db, request, scope, limit, subject=subject, window_minutes=window_minutes)
         return
-    if bucket.expires_at <= now(): bucket.hits, bucket.expires_at = 0, now()+timedelta(minutes=15)
-    bucket.hits += 1
-    blocked = bucket.hits > limit
+    bucket = db.scalar(select(RateBucket).where(RateBucket.key == key).with_for_update())
+    moment = now()
+    if bucket.expires_at <= moment:
+        bucket.hits, bucket.expires_at = 0, moment + timedelta(minutes=window_minutes)
+    blocked = bucket.hits >= limit
+    if not blocked:
+        bucket.hits += 1
+    retry_after = max(1, ceil((bucket.expires_at - moment).total_seconds()))
     db.commit()
-    if blocked: raise HTTPException(429, 'Demasiados intentos. Intenta en 15 minutos')
+    if blocked:
+        raise HTTPException(429, 'Demasiados intentos. Intenta más tarde.',
+                            headers={'Retry-After': str(retry_after)})
+
+
+def limit_auth_ip(request, db, scope):
+    config = request.app.state.config
+    rate_limit(db, request, scope, config.auth_ip_max_requests, window_minutes=config.auth_ip_window_minutes)
 def view(user, workshop_status=None):
     data = dict(id=user.id, name=user.name, email=user.email, role=user.role_code, role_id=user.role, role_name=user.role_info.name, active=user.active, workshop_id=user.workshop_id)
     if workshop_status is not None:
@@ -77,9 +94,26 @@ def view(user, workshop_status=None):
     return data
 
 
+def session_view(db, user, workshop_status):
+    return {**view(user, workshop_status),
+            'work_orders': workshop_status == 'activo' and can_read_work_orders(db, user)}
+
+
 def pending_email(db, user):
     pending = db.get(ClientEmailVerification, user.id)
     return pending is not None and not pending.used
+
+
+def account_enabled(db, user):
+    if (not user.active or user.role_code == 'system' or user.role_info.status != 'activo'
+            or user.role_info.workshop_id != user.workshop_id or pending_email(db, user)):
+        return False
+    if user.role_code == 'client':
+        inactive = db.scalar(select(Client.id).where(
+            Client.workshop_id == user.workshop_id, Client.user_id == user.id, Client.status != 'activo',
+        ))
+        return inactive is None
+    return True
 
 
 def session_current(request: Request, db: DB, credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
@@ -92,7 +126,7 @@ def authenticated_session(request, db, access, audience):
                             audience=audience, issuer='m01-api', options={'require': ['exp', 'sub', 'sid', 'aud', 'iss']})
         session = db.get(Session, claims['sid'])
         user = db.get(User, int(claims['sub']))
-        if not session or session.revoked or session.expires_at <= now() or not user or not user.active or user.role_code == 'system' or user.role_info.status != 'activo' or user.role_info.workshop_id != user.workshop_id or session.user_id != user.id or pending_email(db, user):
+        if not session or not session.totp_verified or session.revoked or session.expires_at <= now() or not user or session.user_id != user.id or not account_enabled(db, user):
             raise ValueError()
         workshop = db.get(Workshop, user.workshop_id)
         if not workshop:
@@ -174,15 +208,32 @@ def refresh_session(request, db):
     refresh = request.cookies.get('refresh', '')
     session = db.scalar(select(Session).where(Session.refresh_hash == digest(refresh)).with_for_update())
     csrf = request.headers.get('x-csrf-token', '')
-    if not session or session.revoked or session.expires_at <= now(): raise HTTPException(401, 'Sesión vencida')
+    if not session or not session.totp_verified or session.revoked or session.expires_at <= now(): raise HTTPException(401, 'Sesión vencida')
     if not csrf or not secrets.compare_digest(session.csrf_hash, digest(csrf)): raise HTTPException(403, 'CSRF inválido')
     return session
 
 class Login(BaseModel):
-    workshop: str | None = Field(default=None, min_length=1, max_length=64)
-    workshop_rfc: str | None = Field(default=None, max_length=32)
+    model_config = ConfigDict(extra='forbid')
     email: EmailStr
-    password: str = Field(max_length=128)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class LoginChallengeInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    challenge: str = Field(pattern=r'^[A-Za-z0-9_-]{43}$')
+
+
+class VerifyLogin(LoginChallengeInput):
+    code: str = Field(pattern=r'^[0-9]{6}$')
+    workshop_choice: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{16}$')
+
+
+class EnrollmentToken(BaseModel):
+    token: str = Field(pattern=r'^[A-Za-z0-9_-]{43}$')
+
+
+class EnrollmentConfirmation(EnrollmentToken):
+    code: str = Field(pattern=r'^[0-9]{6}$')
 
 
 class RegistrationPassword(BaseModel):
@@ -228,12 +279,6 @@ class WorkshopRegistration(WorkshopInput, RegistrationPassword):
         return clean_name(value) if isinstance(value, str) else value
 
 
-class Recovery(BaseModel):
-    workshop: str = Field(min_length=1, max_length=64)
-    email: EmailStr
-class ResetInput(BaseModel):
-    token: str = Field(min_length=20, max_length=200)
-    password: Password
 class PasswordInput(BaseModel):
     current_password: str = Field(max_length=128)
     password: Password
@@ -255,12 +300,10 @@ class EditUser(UserInput):
 class GrantsInput(BaseModel):
     permissions: list[str]
 
-DUMMY_HASH = passwords.hash(secrets.token_urlsafe(32))
 REGISTRATION_FAILURE = 'No fue posible crear la cuenta. Revisa tus datos e intenta de nuevo.'
 REGISTRATION_COOKIE = 'registration_csrf'
 REGISTRATION_PATH = '/api/auth/register'
-RECOVERY_LIFETIME = timedelta(minutes=20)
-RECOVERY_COOLDOWN = timedelta(minutes=2)
+VERIFICATION_RESEND_COOLDOWN = timedelta(minutes=2)
 VERIFICATION_LIFETIME = timedelta(minutes=20)
 
 
@@ -423,7 +466,7 @@ def activate_workshop_registration(db: DBSession, pending: PendingWorkshopRegist
         if isinstance(error, IntegrityError):
             ensure_workshop_unique(db, data, include_rfc=True, report_fields=True)
         raise
-    return {'message': 'Correo confirmado. Ya puedes iniciar sesión.',
+    return {'message': 'Correo confirmado. Solicita a un operador la vinculación de tu autenticador.',
             'email': admin_user.email, 'workshop_rfc': workshop.rfc}
 
 
@@ -508,7 +551,7 @@ def register_client(response: Response, db: DB, tasks: BackgroundTasks,
             audit(db, 'client.registration.created', user, target=customer.id)
         latest = db.scalar(select(func.max(ClientEmailResend.expires_at)).where(
             ClientEmailResend.user_id == user.id)) if pending else None
-        if pending is None or (latest or pending.expires_at) <= moment + VERIFICATION_LIFETIME - RECOVERY_COOLDOWN:
+        if pending is None or (latest or pending.expires_at) <= moment + VERIFICATION_LIFETIME - VERIFICATION_RESEND_COOLDOWN:
             secret = secrets.token_urlsafe(48)
             expires_at = moment + VERIFICATION_LIFETIME
             if pending is None:
@@ -562,67 +605,204 @@ def confirm_client_email(data: ConfirmEmail, request: Request, db: DB):
     pending.used = True
     audit(db, 'client.registration.email_verified', user, target=customer.id)
     db.commit()
-    return {'message': 'Correo confirmado. Ya puedes iniciar sesión.', 'email': user.email, 'workshop_rfc': workshop.rfc}
+    return {'message': 'Correo confirmado. Solicita a un operador la vinculación de tu autenticador.', 'email': user.email, 'workshop_rfc': workshop.rfc}
+
+
+LOGIN_FAILURE = 'Credenciales inválidas o cuenta no disponible'
+LOGIN_CHALLENGE_SECONDS = 180
+DUMMY_PASSWORD_HASH = passwords.hash(secrets.token_urlsafe(24))
+
+
+def login_eligible(db, user, workshop):
+    return (user is not None and workshop is not None and account_enabled(db, user)
+            and (workshop.status == 'activo' or user.role_code == 'admin'))
+
+
+def login_locked(user, moment):
+    if user.locked_until and user.locked_until <= moment:
+        user.failures, user.locked_until = 0, None
+    return user.locked_until is not None
+
+
+def fail_login(db, user, config, moment):
+    user.failures += 1
+    if user.failures >= config.auth_max_failures:
+        user.locked_until = moment + timedelta(minutes=config.auth_lock_minutes)
+        audit(db, 'login.locked', user)
+    audit(db, 'login.failed', user)
+
+
+def prune_login_challenges(db, moment):
+    expired = list(db.scalars(select(LoginChallenge.token_hash).where(
+        LoginChallenge.expires_at <= moment,
+    ).order_by(LoginChallenge.expires_at).limit(100)))
+    if expired:
+        db.execute(delete(LoginChallenge).where(LoginChallenge.token_hash.in_(expired)))
+        db.commit()
 
 
 @api_router.post('/api/auth/login', **operation('login'))
 def login(data: Login, request: Request, response: Response, db: DB):
-    rate_limit(db, request, 'login', 30)
-    slug = data.workshop or settings.login_workshop_slug or settings.seed_workshop_slug
-    if data.workshop_rfc is not None:
-        try:
-            rfc = normalize_rfc(data.workshop_rfc)
-        except ValueError:
-            rfc = None
-        workshop = db.scalar(select(Workshop).where(Workshop.rfc == rfc)) if rfc else None
-        if workshop and workshop.rfc != rfc:
-            workshop = None
-    else:
-        workshop = db.scalar(select(Workshop).where(Workshop.slug == slug))
-    if workshop:
-        workshop = db.scalar(select(Workshop).where(Workshop.id == workshop.id)
-                             .with_for_update().execution_options(populate_existing=True))
-    user = db.scalar(select(User).where(User.workshop_id == workshop.id, User.email == str(data.email).lower()).with_for_update()) if workshop else None
+    limit_auth_ip(request, db, 'login')
+    config = request.app.state.config
     moment = now()
-    locked = bool(user and user.locked_until and user.locked_until > moment)
-    if user and user.locked_until and not locked:
-        user.failures, user.locked_until = 0, None
-    valid = passwords.verify(data.password, user.password_hash if user and not locked else DUMMY_HASH)
-    eligible = bool(user and user.active and user.role_code != 'system'
-                    and user.role_info.status == 'activo' and user.role_info.workshop_id == user.workshop_id
-                    and (workshop.status == 'activo' or user.role_code == 'admin')
-                    and not pending_email(db, user))
-    if not eligible or not valid or locked:
-        if eligible and not locked:
-            user.failures += 1
-            if user.failures >= 5:
-                user.locked_until = moment + timedelta(minutes=15)
-        audit(db, 'login.failed', user); db.commit()
-        raise HTTPException(401, 'Credenciales inválidas o cuenta no disponible')
+    prune_login_challenges(db, moment)
+    email = str(data.email).lower()
+    users = [user for user in db.scalars(select(User).where(User.email == email).order_by(User.id).with_for_update())
+             if user.email.lower() == email]
+    matches, eligible, options, choices = [], [], [], {}
+    if not users:
+        passwords.verify(data.password, DUMMY_PASSWORD_HASH)
+    for user in users:
+        verified = passwords.verify(data.password, user.password_hash)
+        if verified:
+            matches.append(user)
+        workshop = db.get(Workshop, user.workshop_id)
+        if not login_eligible(db, user, workshop) or login_locked(user, moment):
+            continue
+        eligible.append(user)
+        if verified:
+            choice = secrets.token_urlsafe(12)
+            choices[choice] = {'user_id': user.id, 'workshop_id': user.workshop_id,
+                               'password_fingerprint': digest(user.password_hash)}
+            options.append({'id': choice, 'name': workshop.name, 'rfc': workshop.rfc})
+    if not choices:
+        if eligible and not matches:
+            for user in eligible:
+                fail_login(db, user, config, moment)
+        else:
+            audit(db, 'login.failed', users[0] if len(users) == 1 else None)
+        db.commit()
+        raise HTTPException(401, LOGIN_FAILURE)
+    challenge = secrets.token_urlsafe(32)
+    db.add(LoginChallenge(token_hash=digest(challenge), accounts=choices,
+                          expires_at=now() + timedelta(seconds=LOGIN_CHALLENGE_SECONDS)))
+    db.commit()
+    response.headers['Cache-Control'] = 'no-store'
+    return {'challenge': challenge, 'expires_in': LOGIN_CHALLENGE_SECONDS, 'workshops': options}
+
+
+@api_router.post('/api/auth/login/verify', **operation('verify_login'))
+def verify_login(data: VerifyLogin, request: Request, response: Response, db: DB):
+    limit_auth_ip(request, db, 'login')
+    config = request.app.state.config
+    token_hash = digest(data.challenge)
+    challenge = db.scalar(select(LoginChallenge).where(LoginChallenge.token_hash == token_hash).with_for_update())
+    if not challenge or challenge.expires_at <= now():
+        raise HTTPException(401, LOGIN_FAILURE)
+    choice = data.workshop_choice
+    if choice is None and len(challenge.accounts) == 1:
+        choice = next(iter(challenge.accounts))
+    account = challenge.accounts.get(choice)
+    if not account:
+        raise HTTPException(401, LOGIN_FAILURE)
+    user = db.scalar(select(User).where(User.id == account['user_id'],
+                                         User.workshop_id == account['workshop_id']).with_for_update())
+    workshop = db.get(Workshop, account['workshop_id'])
+    moment = now()
+    if (challenge.expires_at <= moment or not login_eligible(db, user, workshop) or login_locked(user, moment)
+            or not secrets.compare_digest(digest(user.password_hash), account['password_fingerprint'])):
+        audit(db, 'login.failed', user)
+        db.commit()
+        raise HTTPException(401, LOGIN_FAILURE)
+    if not consume_code(db, totp_cipher(config), user.id, data.code, moment):
+        fail_login(db, user, config, moment)
+        db.commit()
+        raise HTTPException(401, LOGIN_FAILURE)
+    consumed = db.execute(delete(LoginChallenge).where(LoginChallenge.token_hash == token_hash))
+    if consumed.rowcount != 1:
+        raise HTTPException(401, LOGIN_FAILURE)
     user.failures, user.locked_until = 0, None
     refresh, csrf = secrets.token_urlsafe(48), secrets.token_urlsafe(32)
     lifetime = timedelta(days=7) if workshop.status == 'activo' else timedelta(minutes=10)
     session = Session(id=secrets.token_hex(32), user_id=user.id, refresh_hash=digest(refresh), csrf_hash=digest(csrf),
-                      expires_at=moment+lifetime, agent=request.headers.get('user-agent', '')[:255])
+                      expires_at=moment+lifetime, agent=request.headers.get('user-agent', '')[:255], totp_verified=True)
     db.add(session); audit(db, 'login.success', user); db.commit()
     cookies(request, response, refresh, csrf)
     sync_docs_cookie(request, response, user, session, workshop)
-    return {'access_token': token(user, session), 'user': view(user, workshop.status)}
+    return {'access_token': token(user, session), 'user': session_view(db, user, workshop.status)}
+
+
+@api_router.post('/api/auth/login/cancel', status_code=204, **operation('cancel_login'))
+def cancel_login(data: LoginChallengeInput, db: DB):
+    db.execute(delete(LoginChallenge).where(LoginChallenge.token_hash == digest(data.challenge)))
+    db.commit()
+
+
+def totp_cipher(config: Settings) -> Fernet:
+    key = config.totp_encryption_key
+    if key:
+        try:
+            return Fernet(key.get_secret_value().encode('ascii'))
+        except ValueError:
+            pass
+    raise HTTPException(503, 'El servicio de autenticación no está disponible')
+
+
+def enrollment_secret(data: EnrollmentToken, request: Request, db: DBSession):
+    limit_auth_ip(request, db, 'totp-enrollment')
+    cipher = totp_cipher(request.app.state.config)
+    token_hash = digest(data.token)
+    user_id = db.scalar(select(AuthenticatorEnrollment.user_id).where(
+        AuthenticatorEnrollment.token_hash == token_hash,
+    ))
+    if user_id is not None:
+        user = db.scalar(select(User).where(User.id == user_id).with_for_update())
+        enrollment = db.scalar(select(AuthenticatorEnrollment).where(
+            AuthenticatorEnrollment.user_id == user_id,
+            AuthenticatorEnrollment.token_hash == token_hash,
+        ).with_for_update())
+        if enrollment and enrollment.expires_at > now() and user and account_enabled(db, user):
+            workshop = db.get(Workshop, user.workshop_id)
+            if workshop and (workshop.status == 'activo' or user.role_code == 'admin'):
+                secret = decrypt_secret(cipher, user.id, enrollment.encrypted_secret)
+                if secret is not None:
+                    return user, enrollment, secret
+    raise HTTPException(401, 'Autorización de configuración inválida o vencida')
+
+
+@api_router.post('/api/auth/totp/setup', **operation('totp_setup'))
+def setup_totp(data: EnrollmentToken, request: Request, response: Response, db: DB):
+    _, enrollment, secret = enrollment_secret(data, request, db)
+    if enrollment.revealed:
+        raise HTTPException(401, 'La clave ya se mostró. Si no la conservas, solicita otra autorización')
+    enrollment.revealed = True
+    db.commit()
+    response.headers['Cache-Control'] = 'no-store'
+    return {'secret': secret}
+
+
+@api_router.post('/api/auth/totp/confirm', status_code=204, **operation('totp_confirm'))
+def confirm_totp(data: EnrollmentConfirmation, request: Request, db: DB):
+    user, enrollment, secret = enrollment_secret(data, request, db)
+    if not enrollment.revealed:
+        raise HTTPException(401, 'Primero obtén la clave de configuración')
+    step = matching_step(secret, data.code, now())
+    if step is None:
+        raise HTTPException(401, 'Código del autenticador inválido o vencido')
+    credential = db.get(UserAuthenticator, user.id)
+    if credential is None:
+        credential = UserAuthenticator(user_id=user.id)
+        db.add(credential)
+    credential.encrypted_secret = enrollment.encrypted_secret
+    credential.last_accepted_step = step
+    revoke_all(db, user)
+    db.delete(enrollment)
+    audit(db, 'totp.enrollment.confirmed', user)
+    db.commit()
 
 @api_router.post('/api/auth/refresh', **operation('refresh'))
 def refresh(request: Request, response: Response, db: DB):
     session = refresh_session(request, db)
     user = db.get(User, session.user_id)
     workshop = db.get(Workshop, user.workshop_id) if user else None
-    if (not user or not user.active or user.role_code == 'system' or user.role_info.status != 'activo'
-            or user.role_info.workshop_id != user.workshop_id or not workshop
-            or workshop.status != 'activo' or pending_email(db, user)):
+    if not user or not workshop or workshop.status != 'activo' or not account_enabled(db, user):
         raise HTTPException(401, 'Cuenta no disponible')
     secret, csrf = secrets.token_urlsafe(48), secrets.token_urlsafe(32)
     session.refresh_hash, session.csrf_hash = digest(secret), digest(csrf)
     audit(db, 'session.refreshed', user); db.commit(); cookies(request, response, secret, csrf)
     sync_docs_cookie(request, response, user, session, workshop)
-    return {'access_token': token(user, session), 'user': view(user, workshop.status)}
+    return {'access_token': token(user, session), 'user': session_view(db, user, workshop.status)}
 
 @api_router.post('/api/auth/logout', status_code=204, **operation('logout'))
 def logout(request: Request, response: Response, db: DB):
@@ -653,46 +833,6 @@ def mail_workshop_verification(email, secret):
                    f'Confirma tu correo en 20 minutos: {settings.web_origin}/confirmar-correo-taller#token={secret}')
 
 
-def mail_reset(email, secret):
-    send_auth_mail(email, 'Restablecer contraseña · Taller',
-                   f'Restablece tu contraseña en 20 minutos: {settings.web_origin}/restablecer#token={secret}')
-
-
-@api_router.post('/api/auth/forgot-password', status_code=202, **operation('forgot'))
-def forgot(data: Recovery, request: Request, tasks: BackgroundTasks, db: DB):
-    rate_limit(db, request, 'recovery', 10)
-    workshop = db.scalar(select(Workshop).where(Workshop.slug == data.workshop))
-    user = db.scalar(select(User).where(User.workshop_id == workshop.id, User.email == str(data.email).lower(), User.active == True).with_for_update()) if workshop else None
-    if (user and workshop.status == 'activo' and user.role_code != 'system'
-            and user.role_info.status == 'activo' and not pending_email(db, user)):
-        moment = now()
-        recent = db.scalar(select(Reset.id).where(
-            Reset.user_id == user.id, Reset.used.is_(False),
-            Reset.expires_at > moment + RECOVERY_LIFETIME - RECOVERY_COOLDOWN,
-        ).limit(1).with_for_update())
-        if recent is None:
-            secret = secrets.token_urlsafe(48)
-            db.add(Reset(user_id=user.id, token_hash=digest(secret), expires_at=moment + RECOVERY_LIFETIME))
-            tasks.add_task(mail_reset, user.email, secret)
-    audit(db, 'password.requested', user); db.commit()
-    return {'message': 'Si la cuenta está disponible, recibirás un enlace de recuperación.'}
-
-@api_router.post('/api/auth/reset-password', status_code=204, **operation('reset'))
-def reset(data: ResetInput, request: Request, db: DB):
-    rate_limit(db, request, 'reset', 20); validate_password(data.password)
-    token_hash = digest(data.token)
-    user_id = db.scalar(select(Reset.user_id).where(Reset.token_hash == token_hash))
-    if user_id is None: raise HTTPException(400, 'Enlace inválido o vencido')
-    user = db.scalar(select(User).where(User.id == user_id).with_for_update())
-    item = db.scalar(select(Reset).where(Reset.token_hash == token_hash).with_for_update())
-    workshop = db.get(Workshop, user.workshop_id) if user else None
-    if (not item or item.used or item.expires_at <= now() or not user or not user.active
-            or not workshop or workshop.status != 'activo' or pending_email(db, user)):
-        raise HTTPException(400, 'Enlace inválido o vencido')
-    user.password_hash = passwords.hash(data.password); user.failures = 0; user.locked_until = None
-    db.execute(update(Reset).where(Reset.user_id == user.id).values(used=True))
-    revoke_all(db, user); audit(db, 'password.reset', user); db.commit()
-
 @api_router.get('/api/me', **operation('me'))
 def me(request: Request, user: SessionCurrent, db: DB):
     permissions = db.scalars(select(Grant.permission).where(
@@ -700,7 +840,7 @@ def me(request: Request, user: SessionCurrent, db: DB):
         Grant.permission.in_(configurable_permissions(user.role_code)),
     )).all()
     audit(db, 'profile.read', user); db.commit()
-    return {**view(user, request.state.workshop_status), 'permissions': permissions}
+    return {**session_view(db, user, request.state.workshop_status), 'permissions': permissions}
 @api_router.put('/api/me/password', status_code=204, **operation('change_password'))
 def change_password(data: PasswordInput, user: Current, db: DB):
     validate_password(data.password)
@@ -834,6 +974,7 @@ from .m02 import register_m02
 register_m02(api_router, db_session, current, rate_limit)
 from .vehicle_cases import register_vehicle_cases
 register_vehicle_cases(api_router, db_session, current, rate_limit)
+register_work_orders(api_router, db_session, current)
 
 
 def create_api(config: Settings):
@@ -852,8 +993,9 @@ def create_api(config: Settings):
     )
     app.state.config = config
     app.include_router(api_router)
-    app.add_middleware(RequestBodyLimit)
+    app.add_middleware(RequestBodyLimit, config=config)
     app.add_middleware(CORSMiddleware, allow_origins=config.cors_origins, allow_credentials=True,
+                       expose_headers=['Retry-After'],
                        allow_methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
                        allow_headers=['Authorization', 'Content-Type', 'X-CSRF-Token'])
     app.middleware('http')(headers)

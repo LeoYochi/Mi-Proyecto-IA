@@ -1,4 +1,5 @@
 import os
+from datetime import timezone
 from pathlib import Path
 if not (Path(__file__).resolve().parents[1] / '.env').exists():
     os.environ.setdefault('DB_PASSWORD', 'test-password')
@@ -16,9 +17,13 @@ from app.models import Base, User, Workshop, Grant, Role
 from app.database import db_session
 from app.main import app
 from app.security import passwords, DEFAULTS, ROLES
+from cryptography.fernet import Fernet
+from pydantic import SecretStr
+from app.config import settings
 
 @pytest.fixture
 def client(monkeypatch):
+    monkeypatch.setattr(settings, 'totp_encryption_key', SecretStr(Fernet.generate_key().decode('ascii')))
     engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     factory = sessionmaker(engine, class_=AuditedSession, expire_on_commit=False)
@@ -37,6 +42,27 @@ def client(monkeypatch):
     app.dependency_overrides.clear(); engine.dispose()
 
 def signin(client, uid=1, workshop='uno'):
-    r = client.post('/api/auth/login', json={'workshop': workshop, 'email': f'u{uid}@example.com', 'password': 'Clave123'})
+    r = authenticate(client, f'u{uid}@example.com', provision_code(uid))
     assert r.status_code == 200
     return {'Authorization': 'Bearer '+r.json()['access_token']}
+
+
+def authenticate(client, email, code, password='Clave123'):
+    result = client.post('/api/auth/login', json={'email': email, 'password': password})
+    if result.status_code != 200:
+        return result
+    return client.post('/api/auth/login/verify', json={'challenge': result.json()['challenge'], 'code': code})
+
+
+def provision_code(user_id):
+    """Provision a fresh credential for suites focused on post-login behavior."""
+    import pyotp
+    from app.main import now, totp_cipher
+    from app.models import UserAuthenticator
+    from app.totp import encrypt_secret, generate_secret
+
+    secret = generate_secret()
+    with database.SessionLocal.begin() as db:
+        db.merge(UserAuthenticator(user_id=user_id, encrypted_secret=encrypt_secret(totp_cipher(settings), user_id, secret),
+                                   last_accepted_step=-1))
+    return pyotp.TOTP(secret).at(now().replace(tzinfo=timezone.utc))
